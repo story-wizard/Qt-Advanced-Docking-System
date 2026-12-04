@@ -192,6 +192,10 @@ inline bool floatingWindowDockDistanceReached(const QPoint& StartPosition,
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
 // Utils to directly communicate with the X server
 /**
+ * Returns true if the application runs on the X11 (xcb) platform plugin.
+ */
+bool is_platform_x11();
+/**
  * Get atom from cache or request it from the XServer.
  */
 xcb_atom_t xcb_get_atom(const char *name);

@@ -1,4 +1,5 @@
 #include <QtTest/QtTest>
+#include <QGuiApplication>
 #include <QLineEdit>
 #include <QPointer>
 #include "DockAreaWidget.h"
@@ -162,6 +163,27 @@ private slots:
         settle();
         QVERIFY(preview->isFloating());
         QVERIFY(preview->window()->updatesEnabled());
+    }
+
+    void floatingWindowLeavesDockedPanelsNonNative()
+    {
+        if (QGuiApplication::platformName() == QLatin1String("xcb"))
+            QSKIP("X11 window manager hints need the floating window id");
+        CDockManager manager;
+        manager.setPersistentDockWidgetHostsEnabled(true);
+        manager.resize(800, 600);
+        manager.show();
+        auto *main = new CDockWidget("Main");
+        main->setWidget(new QLineEdit("Main"));
+        manager.addDockWidget(LeftDockWidgetArea, main);
+        auto *preview = new CDockWidget("Preview");
+        preview->setWidget(new QLineEdit("Preview"));
+        manager.addDockWidget(RightDockWidgetArea, preview);
+        preview->setFloating();
+        settle();
+        QVERIFY(preview->isFloating());
+        QCOMPARE(main->parentWidget(), &manager);
+        QVERIFY(!main->internalWinId());
     }
 
     void activationChangesPreserveFloatingWindows()
