@@ -133,8 +133,10 @@ private slots:
 	void externalPreview_rapidReversalRetargetsInFlightSlide();
 	void externalPreview_tabRemovalCancelsInFlightSlides();
 	void externalPreview_wideSlotKeepsDestinationTabVisible();
+	void floatingDrag_reenteringSourceHeaderResumesTabReorder_data();
 	void floatingDrag_reenteringSourceHeaderResumesTabReorder();
 	void floatingDrag_enteringAnotherHeaderPreviewsUntilRelease();
+	void floatingDrag_overlaysDisabledIgnoresAnotherHeader();
 	void floatingDrag_singleTabSourceUsesLiveTabSnapshot_data();
 	void floatingDrag_singleTabSourceUsesLiveTabSnapshot();
 	void floatingDrag_inactiveTabUsesVisibleSourceAreaSize();
@@ -949,9 +951,19 @@ void TabDragTest::floatingDrag_invalidatedGestureCancels()
 		QCOMPARE(Source->dockAreaWidget(), SourceArea.data());
 }
 
+void TabDragTest::floatingDrag_reenteringSourceHeaderResumesTabReorder_data()
+{
+	QTest::addColumn<bool>("OverlaysEnabled");
+	QTest::newRow("overlays-enabled") << true;
+	QTest::newRow("overlays-disabled") << false;
+}
+
+
 void TabDragTest::floatingDrag_reenteringSourceHeaderResumesTabReorder()
 {
+	QFETCH(bool, OverlaysEnabled);
 	CDockManager Manager;
+	Manager.setDropOverlaysEnabled(OverlaysEnabled);
 	Manager.resize(720, 450);
 	auto First = makeDockWidget(Manager, QStringLiteral("Agent Workspace"));
 	auto Second = makeDockWidget(Manager, QStringLiteral("Second"));
@@ -1009,6 +1021,51 @@ void TabDragTest::floatingDrag_reenteringSourceHeaderResumesTabReorder()
 	sendMouseEvent(FirstTab, QEvent::MouseButtonRelease, ContinueRight,
 		Qt::LeftButton, Qt::NoButton);
 	QCOMPARE(FirstTab->dragState(), DraggingInactive);
+}
+
+
+void TabDragTest::floatingDrag_overlaysDisabledIgnoresAnotherHeader()
+{
+	CDockManager Manager;
+	Manager.resize(900, 500);
+	auto First = makeDockWidget(Manager, QStringLiteral("Agent Workspace"));
+	auto SourceSibling = makeDockWidget(Manager, QStringLiteral("Source"));
+	auto TargetSibling = makeDockWidget(Manager, QStringLiteral("Target"));
+	auto SourceArea = Manager.addDockWidget(CenterDockWidgetArea, First);
+	Manager.addDockWidgetTabToArea(SourceSibling, SourceArea);
+	auto TargetArea = Manager.addDockWidget(RightDockWidgetArea,
+		TargetSibling, SourceArea);
+	Manager.show();
+	QApplication::processEvents();
+	Manager.setDropOverlaysEnabled(false);
+
+	auto FirstTab = First->tabWidget();
+	auto TargetTab = TargetSibling->tabWidget();
+	auto TargetTabBar = TargetArea->titleBar()->tabBar();
+
+	const QPoint PressPos = FirstTab->mapToGlobal(FirstTab->rect().center());
+	sendMouseEvent(FirstTab, QEvent::MouseButtonPress, PressPos,
+		Qt::LeftButton, Qt::LeftButton);
+	QApplication::processEvents();
+	const QPoint UndockPos = PressPos
+		+ QPoint(0, CDockManager::startDragDistance());
+	sendMouseEvent(FirstTab, QEvent::MouseMove, UndockPos,
+		Qt::NoButton, Qt::LeftButton);
+	QCOMPARE(FirstTab->dragState(), DraggingFloatingWidget);
+
+	const QPoint TargetHeaderPos =
+		TargetTab->mapToGlobal(TargetTab->rect().center());
+	sendMouseEvent(FirstTab, QEvent::MouseMove, TargetHeaderPos,
+		Qt::NoButton, Qt::LeftButton);
+	QCOMPARE(FirstTab->dragState(), DraggingFloatingWidget);
+	QCOMPARE(TargetTabBar->externalTabDragPreviewWidth(), 0);
+	QVERIFY(!anyDockOverlayVisible(Manager));
+
+	sendMouseEvent(FirstTab, QEvent::MouseButtonRelease, TargetHeaderPos,
+		Qt::LeftButton, Qt::NoButton);
+	QCOMPARE(FirstTab->dragState(), DraggingInactive);
+	QVERIFY(First->dockAreaWidget() != TargetArea);
+	QCOMPARE(TargetArea->dockWidgetsCount(), 1);
 }
 
 

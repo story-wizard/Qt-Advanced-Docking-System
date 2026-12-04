@@ -176,6 +176,49 @@ struct FloatingDragPreviewPrivate
 	 */
 	FloatingDragPreviewPrivate(CFloatingDragPreview *_public);
 	void updateDropOverlays(const QPoint &GlobalPos);
+
+	bool isOverTabHeader(CDockAreaWidget* DockArea, const QPoint& GlobalPos) const
+	{
+		return TabDrag && DockArea && DockArea->isVisible()
+			&& !DockArea->titleBar()->isHidden()
+			&& DockArea->titleBarGeometry().contains(
+				DockArea->mapFromGlobal(GlobalPos));
+	}
+
+	void previewHeaderTabReorder(CDockAreaWidget* DockArea,
+		const QPoint& GlobalPos, int DragDirection)
+	{
+		auto SourceArea = sourceArea();
+		auto TabBar = DockArea->titleBar()->tabBar();
+		if (TabReorderArea != DockArea)
+		{
+			clearTabReorderPreview();
+		}
+		TabReorderArea = DockArea;
+		auto DockAreaOverlay = DockManager->dockAreaOverlay();
+		DockManager->containerOverlay()->hideOverlay();
+		if (DockArea == SourceArea)
+		{
+			TabReorderIndex = TabBar->tabInsertIndexAt(
+				TabBar->mapFromGlobal(GlobalPos));
+			DockAreaOverlay->hideOverlay();
+		}
+		else
+		{
+			TabReorderIndex = TabBar->previewExternalTabDrag(
+				GlobalPos.x() - DragStartMousePosition.x(),
+				TabInsertionWidth, DragDirection);
+			DockAreaOverlay->setAllowedAreas(CenterDockWidgetArea);
+			DockAreaOverlay->setDropPreviewOutlineOnly(true);
+			DockAreaOverlay->enableDropPreview(true);
+			DockAreaOverlay->showOverlay(DockArea, GlobalPos);
+		}
+		setHeaderOnly(true, DockArea, GlobalPos);
+		if (CDockManager::testConfigFlag(CDockManager::DragPreviewIsDynamic))
+		{
+			setHidden(false);
+		}
+	}
 	void updateDragPreviewHeaders(const QPoint& GlobalTopLeft)
 	{
 		if (HeaderPreviewPixmap.isNull() || !DockManager || Canceled)
@@ -294,19 +337,6 @@ void FloatingDragPreviewPrivate::updateDropOverlays(const QPoint &GlobalPos)
 
 	auto ContainerOverlay = DockManager->containerOverlay();
 	auto DockAreaOverlay = DockManager->dockAreaOverlay();
-	if (!DockManager->dropOverlaysEnabled())
-	{
-		clearTabReorderPreview();
-		setHeaderOnly(false);
-		DropContainer = nullptr;
-		ContainerOverlay->hideOverlay();
-		DockAreaOverlay->hideOverlay();
-		if (CDockManager::testConfigFlag(CDockManager::DragPreviewIsDynamic))
-		{
-			setHidden(false);
-		}
-		return;
-	}
 
 	CDockContainerWidget *TopContainer = nullptr;
 	if (SourceContainer)
@@ -342,6 +372,30 @@ void FloatingDragPreviewPrivate::updateDropOverlays(const QPoint &GlobalPos)
 				}
 			}
 		}
+	}
+
+	if (!DockManager->dropOverlaysEnabled())
+	{
+		// Docking is gated off, but the source header still owns its in-place
+		// reorder gesture.
+		auto DockArea = TopContainer ? TopContainer->dockAreaAt(GlobalPos) : nullptr;
+		if (DockArea && DockArea == sourceArea()
+		 && isOverTabHeader(DockArea, GlobalPos))
+		{
+			DropContainer = TopContainer;
+			previewHeaderTabReorder(DockArea, GlobalPos, DragDirection);
+			return;
+		}
+		clearTabReorderPreview();
+		setHeaderOnly(false);
+		DropContainer = nullptr;
+		ContainerOverlay->hideOverlay();
+		DockAreaOverlay->hideOverlay();
+		if (CDockManager::testConfigFlag(CDockManager::DragPreviewIsDynamic))
+		{
+			setHidden(false);
+		}
+		return;
 	}
 
 	DropContainer = TopContainer;
@@ -393,55 +447,14 @@ void FloatingDragPreviewPrivate::updateDropOverlays(const QPoint &GlobalPos)
 	// preview-only until release. Check the already-visible container glyph
 	// before taking this fast path so an explicit glyph hit keeps priority,
 	// without showing and immediately hiding overlays on every header move.
-	if (TabDrag && DockArea && DockArea->isVisible()
-	 && !DockArea->titleBar()->isHidden()
-	 && DockArea->titleBarGeometry().contains(
-		DockArea->mapFromGlobal(GlobalPos))
+	if (isOverTabHeader(DockArea, GlobalPos)
 	 && ContainerOverlay->dropIndicatorAreaUnderCursor(GlobalPos)
-		== InvalidDockWidgetArea)
+		== InvalidDockWidgetArea
+	 && (DockArea == sourceArea()
+		|| DockArea->allowedAreas().testFlag(CenterDockWidgetArea)))
 	{
-		auto SourceArea = sourceArea();
-
-		if (DockArea == SourceArea
-		 || DockArea->allowedAreas().testFlag(CenterDockWidgetArea))
-		{
-			auto TabBar = DockArea->titleBar()->tabBar();
-			if (TabReorderArea != DockArea)
-			{
-				clearTabReorderPreview();
-			}
-			TabReorderArea = DockArea;
-			if (DockArea == SourceArea)
-			{
-				TabReorderIndex = TabBar->tabInsertIndexAt(
-					TabBar->mapFromGlobal(GlobalPos));
-			}
-			else
-			{
-				TabReorderIndex = TabBar->previewExternalTabDrag(
-					GlobalPos.x() - DragStartMousePosition.x(),
-					TabInsertionWidth, DragDirection);
-			}
-			ContainerOverlay->hideOverlay();
-			if (DockArea == SourceArea)
-			{
-				DockAreaOverlay->hideOverlay();
-			}
-			else
-			{
-				DockAreaOverlay->setAllowedAreas(CenterDockWidgetArea);
-				DockAreaOverlay->setDropPreviewOutlineOnly(true);
-				DockAreaOverlay->enableDropPreview(true);
-				DockAreaOverlay->showOverlay(DockArea, GlobalPos);
-			}
-			setHeaderOnly(true, DockArea, GlobalPos);
-			if (CDockManager::testConfigFlag(
-				CDockManager::DragPreviewIsDynamic))
-			{
-				setHidden(false);
-			}
-			return;
-		}
+		previewHeaderTabReorder(DockArea, GlobalPos, DragDirection);
+		return;
 	}
 	clearTabReorderPreview();
 	setHeaderOnly(false);
