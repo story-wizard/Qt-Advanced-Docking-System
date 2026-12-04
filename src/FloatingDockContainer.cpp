@@ -1887,9 +1887,13 @@ bool CFloatingDockContainer::isMaximized() const
 //============================================================================
 void CFloatingDockContainer::show()
 {
-	// Prevent this window from showing in the taskbar and pager (alt+tab)
-	internal::xcb_add_prop(true, winId(), "_NET_WM_STATE", "_NET_WM_STATE_SKIP_TASKBAR");
-	internal::xcb_add_prop(true, winId(), "_NET_WM_STATE", "_NET_WM_STATE_SKIP_PAGER");
+	// Prevent this window from showing in the taskbar and pager (alt+tab).
+	// winId() makes every child of the dock manager native, so only call it on X11.
+	if (internal::is_platform_x11())
+	{
+		internal::xcb_add_prop(true, winId(), "_NET_WM_STATE", "_NET_WM_STATE_SKIP_TASKBAR");
+		internal::xcb_add_prop(true, winId(), "_NET_WM_STATE", "_NET_WM_STATE_SKIP_PAGER");
+	}
 	Super::show();
 }
 
