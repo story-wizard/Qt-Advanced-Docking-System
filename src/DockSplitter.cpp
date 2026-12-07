@@ -29,8 +29,11 @@
 //============================================================================
 #include "DockSplitter.h"
 
+#include <QApplication>
 #include <QDebug>
 #include <QChildEvent>
+#include <QCursor>
+#include <QHash>
 #include <QVariant>
 #include <QMouseEvent>
 #include <QPointer>
@@ -39,21 +42,62 @@
 #include <QTimer>
 #include <QSplitterHandle>
 #include "DockAreaWidget.h"
+#include "DockManager.h"
 
 namespace ads
 {
+namespace
+{
+// PROTOTYPE (seam segments): throwaway, see branch prototype/seam-segments.
+constexpr int kAlignTolerance = 2;
+
+int across(Qt::Orientation o, const QPoint& p) { return o == Qt::Horizontal ? p.x() : p.y(); }
+int along(Qt::Orientation o, const QPoint& p) { return o == Qt::Horizontal ? p.y() : p.x(); }
+QPoint acrossPoint(Qt::Orientation o, int v) { return o == Qt::Horizontal ? QPoint(v, 0) : QPoint(0, v); }
+
+int centerAcross(const QSplitterHandle* h)
+{
+    return across(h->orientation(), h->mapToGlobal(h->rect().center()));
+}
+
+CDockSplitter* makeDockSplitter(Qt::Orientation o)
+{
+    auto* s = new CDockSplitter(o);
+    s->setOpaqueResize(CDockManager::testConfigFlag(CDockManager::OpaqueSplitterResize));
+    s->setChildrenCollapsible(false);
+    return s;
+}
+
+int handleIndex(const QSplitter* s, const QSplitterHandle* h)
+{
+    for (int i = 1; i < s->count(); ++i)
+        if (s->handle(i) == h) return i;
+    return -1;
+}
+}
+
 class DockSplitterHandle : public QSplitterHandle
 {
     struct Target
     {
         QPointer<DockSplitterHandle> handle;
-        QPoint offset;
+        int start = 0;
+    };
+    struct Crossing
+    {
+        int along = 0;
+        int a = 0;
+        int b = 0;
     };
     QList<Target> targets;
     bool intersectionActive = false;
     bool intersectionHovered = false;
     bool pointerHovered = false;
     bool pressed = false;
+    bool pendingSegment = false;
+    bool rebuilding = false;
+    QPoint pressGlobal;
+    QRect hoverSpan;
     QVariantAnimation highlightAnimation;
     QTimer highlightDelay;
     qreal highlightOpacity = 0.0;
@@ -91,6 +135,7 @@ class DockSplitterHandle : public QSplitterHandle
             {
                 handle->intersectionHovered = false;
                 handle->updateHighlight();
+                handle->update();
             }
         previewTargets = next;
         for (const auto& handle : previewTargets)
@@ -98,6 +143,7 @@ class DockSplitterHandle : public QSplitterHandle
             {
                 handle->intersectionHovered = true;
                 handle->updateHighlight();
+                handle->update();
             }
     }
 
@@ -114,7 +160,7 @@ class DockSplitterHandle : public QSplitterHandle
             }
     }
 
-    QList<DockSplitterHandle*> nearby(const QPoint& global) const
+    QList<DockSplitterHandle*> allHandles() const
     {
         auto* root = splitter();
         while (auto* parent = qobject_cast<CDockSplitter*>(root->parentWidget()))
@@ -125,39 +171,273 @@ class DockSplitterHandle : public QSplitterHandle
             for (int i = 0; i < splitters[n]->count(); ++i)
                 if (auto* child = qobject_cast<CDockSplitter*>(splitters[n]->widget(i)))
                     splitters.append(child);
-        bool horizontal = false, vertical = false;
         for (auto* s : splitters)
             for (int i = 1; i < s->count(); ++i)
             {
                 auto* h = dynamic_cast<DockSplitterHandle*>(s->handle(i));
-                if (!h || !h->isVisible() || !h->isEnabled()) continue;
-                const QRect bounds(h->mapToGlobal(QPoint()), h->size());
-                const int margin = qMax(6, splitter()->handleWidth() + 1);
-                if (!bounds.adjusted(-margin, -margin, margin, margin).contains(global)) continue;
-                result.append(h);
-                horizontal |= h->orientation() == Qt::Horizontal;
-                vertical |= h->orientation() == Qt::Vertical;
+                if (h && h->isVisible() && h->isEnabled()) result.append(h);
             }
+        return result;
+    }
+
+    QList<DockSplitterHandle*> nearby(const QPoint& global) const
+    {
+        QList<DockSplitterHandle*> result;
+        bool horizontal = false, vertical = false;
+        const int margin = qMax(6, splitter()->handleWidth() + 1);
+        for (auto* h : allHandles())
+        {
+            const QRect bounds(h->mapToGlobal(QPoint()), h->size());
+            if (!bounds.adjusted(-margin, -margin, margin, margin).contains(global)) continue;
+            result.append(h);
+            horizontal |= h->orientation() == Qt::Horizontal;
+            vertical |= h->orientation() == Qt::Vertical;
+        }
         return horizontal && vertical ? result : QList<DockSplitterHandle*>();
+    }
+
+    QPair<int, int> alongExtent() const
+    {
+        const QRect g(mapToGlobal(QPoint()), size());
+        return orientation() == Qt::Horizontal ? qMakePair(g.top(), g.bottom()) : qMakePair(g.left(), g.right());
+    }
+
+    QList<DockSplitterHandle*> lineHandles() const
+    {
+        QList<DockSplitterHandle*> candidates;
+        const int mine = centerAcross(this);
+        for (auto* h : allHandles())
+            if (h != this && h->orientation() == orientation()
+                && qAbs(centerAcross(h) - mine) <= kAlignTolerance)
+                candidates.append(h);
+        QList<DockSplitterHandle*> result{const_cast<DockSplitterHandle*>(this)};
+        auto [lo, hi] = alongExtent();
+        const int gap = splitter()->handleWidth() + 2;
+        for (bool grew = true; grew;)
+        {
+            grew = false;
+            for (auto* h : candidates)
+            {
+                if (result.contains(h)) continue;
+                const auto [clo, chi] = h->alongExtent();
+                if (clo > hi + gap || chi < lo - gap) continue;
+                result.append(h);
+                lo = qMin(lo, clo);
+                hi = qMax(hi, chi);
+                grew = true;
+            }
+        }
+        return result;
+    }
+
+    QList<Crossing> crossings() const
+    {
+        auto* s = splitter();
+        const int j = handleIndex(s, this);
+        if (j < 1 || s->widget(j - 1)->isHidden()) return {};
+        auto* a = qobject_cast<CDockSplitter*>(s->widget(j - 1));
+        auto* b = qobject_cast<CDockSplitter*>(s->widget(j));
+        if (!a || !b || a->orientation() == s->orientation() || b->orientation() == s->orientation())
+            return {};
+        QList<Crossing> result;
+        for (int k = 1; k < a->count(); ++k)
+        {
+            auto* ha = a->handle(k);
+            if (!ha->isVisible()) continue;
+            const int ca = centerAcross(ha);
+            for (int m = 1; m < b->count(); ++m)
+            {
+                auto* hb = b->handle(m);
+                if (hb->isVisible() && qAbs(centerAcross(hb) - ca) <= kAlignTolerance)
+                    result.append({ca, k, m});
+            }
+        }
+        return result;
+    }
+
+    QRect segmentSpan(const QPoint& global) const
+    {
+        const auto cs = crossings();
+        if (cs.isEmpty()) return {};
+        const int t = along(orientation(), global);
+        auto [lo, hi] = alongExtent();
+        for (const auto& c : cs)
+        {
+            if (c.along < t) lo = qMax(lo, c.along);
+            else hi = qMin(hi, c.along);
+        }
+        const QPoint origin = mapToGlobal(QPoint());
+        return orientation() == Qt::Horizontal
+            ? QRect(0, lo - origin.y(), width(), hi - lo + 1)
+            : QRect(lo - origin.x(), 0, hi - lo + 1, height());
+    }
+
+    static DockSplitterHandle* splitAt(QSplitter* s, int j, const Crossing& c, int t)
+    {
+        auto* a = static_cast<QSplitter*>(s->widget(j - 1));
+        auto* b = static_cast<QSplitter*>(s->widget(j));
+        const Qt::Orientation o = s->orientation();
+        const Qt::Orientation p = a->orientation();
+        const int hw = s->handleWidth();
+        const QList<int> sSizes = s->sizes();
+        struct Part
+        {
+            QList<QWidget*> widgets;
+            QList<int> sizes;
+        };
+        QHash<QWidget*, bool> hidden;
+        auto part = [&](QSplitter* x, int from, int to) {
+            const QList<int> sizes = x->sizes();
+            Part r;
+            for (int i = from; i < to; ++i)
+            {
+                r.widgets.append(x->widget(i));
+                r.sizes.append(sizes[i]);
+                hidden.insert(x->widget(i), x->widget(i)->isHidden());
+            }
+            return r;
+        };
+        const Part aL = part(a, 0, c.a), aR = part(a, c.a, a->count());
+        const Part bL = part(b, 0, c.b), bR = part(b, c.b, b->count());
+        auto extent = [&](const Part& pt) {
+            int sum = 0, visible = 0;
+            for (int i = 0; i < pt.widgets.size(); ++i)
+                if (!hidden.value(pt.widgets[i]))
+                {
+                    sum += pt.sizes[i];
+                    ++visible;
+                }
+            return sum + qMax(0, visible - 1) * hw;
+        };
+        QList<QWidget*> created;
+        auto build = [&](const Part& pt) -> QWidget* {
+            if (pt.widgets.size() == 1) return pt.widgets.first();
+            auto* w = makeDockSplitter(p);
+            for (auto* x : pt.widgets) w->addWidget(x);
+            w->setSizes(pt.sizes);
+            created.append(w);
+            return w;
+        };
+        QWidget* parts[4] = {build(aL), build(bL), build(aR), build(bR)};
+        auto* left = makeDockSplitter(o);
+        left->addWidget(parts[0]);
+        left->addWidget(parts[1]);
+        auto* right = makeDockSplitter(o);
+        right->addWidget(parts[2]);
+        right->addWidget(parts[3]);
+        created << left << right;
+        const QList<int> pSizes{extent(aL), extent(aR)};
+        if (s->count() == 2)
+        {
+            delete a;
+            delete b;
+            s->setOrientation(p);
+            s->addWidget(left);
+            s->addWidget(right);
+            s->setSizes(pSizes);
+        }
+        else
+        {
+            auto* host = makeDockSplitter(p);
+            host->addWidget(left);
+            host->addWidget(right);
+            created.append(host);
+            QList<int> next = sSizes;
+            next[j - 1] = sSizes[j - 1] + hw + sSizes[j];
+            next.removeAt(j);
+            delete a;
+            delete b;
+            s->insertWidget(j - 1, host);
+            s->setSizes(next);
+            host->setSizes(pSizes);
+        }
+        const QList<int> lrSizes{sSizes[j - 1], sSizes[j]};
+        left->setSizes(lrSizes);
+        right->setSizes(lrSizes);
+        for (int i = created.size() - 1; i >= 0; --i) created[i]->show();
+        for (auto it = hidden.cbegin(); it != hidden.cend(); ++it) it.key()->setVisible(!it.value());
+        return static_cast<DockSplitterHandle*>((t < c.along ? left : right)->handle(1));
+    }
+
+    void startSegmentRebuild()
+    {
+        QPointer<QSplitter> s = splitter();
+        const int j = handleIndex(s, this);
+        const int offset = across(orientation(), pressGlobal) - across(orientation(), mapToGlobal(QPoint()));
+        const int t = along(orientation(), pressGlobal);
+        const QPoint press = pressGlobal;
+        rebuilding = true;
+        pressed = false;
+        updateHighlight();
+        if (mouseGrabber() == this) releaseMouse();
+        QPointer<DockSplitterHandle> self(this);
+        QTimer::singleShot(0, s, [self, s, j, offset, t, press] {
+            if (self) self->rebuilding = false;
+            if (!s || j < 1 || j >= s->count()) return;
+            auto* cur = dynamic_cast<DockSplitterHandle*>(s->handle(j));
+            if (!cur) return;
+            QWidget* window = s->window();
+            window->setUpdatesEnabled(false);
+            for (int guard = 0; guard < 16; ++guard)
+            {
+                const auto cs = cur->crossings();
+                if (cs.isEmpty()) break;
+                cur = splitAt(cur->splitter(), handleIndex(cur->splitter(), cur), cs.first(), t);
+            }
+            window->setUpdatesEnabled(true);
+            cur->beginSegmentDrag(press, offset);
+        });
+    }
+
+    void beginSegmentDrag(const QPoint& press, int offset)
+    {
+        pressGlobal = press;
+        pressed = true;
+        hoverSpan = {};
+        targets = {{this, across(orientation(), press) - offset}};
+        updateHighlight();
+        grabMouse();
+        moveTargets(QCursor::pos(), false);
+    }
+
+    void beginTargets(const QList<DockSplitterHandle*>& handles)
+    {
+        for (auto* h : handles)
+        {
+            targets.append({h, across(h->orientation(), h->mapToGlobal(QPoint()))});
+            h->intersectionActive = true;
+            h->updateHighlight();
+        }
     }
 
     bool moveTargets(const QPoint& global, bool commit)
     {
         const auto activeTargets = targets;
         QPointer<DockSplitterHandle> guard(this);
-        for (const auto& target : activeTargets)
+        for (const Qt::Orientation o : {Qt::Horizontal, Qt::Vertical})
         {
-            auto* h = target.handle.data();
-            if (!h || !h->isVisible() || (commit && h->opaqueResize())) continue;
-            const auto local = h->splitter()->mapFromGlobal(global - target.offset);
-            const int rtlOffset = h->orientation() == Qt::Horizontal
-                && h->splitter()->isRightToLeft() ? h->width() : 0;
-            const int position = h->orientation() == Qt::Horizontal ? local.x() + rtlOffset : local.y();
-            if (commit || h->opaqueResize()) h->moveSplitter(position);
-            else static_cast<CDockSplitter*>(h->splitter())->setRubberBand(
-                h->closestLegalPosition(position) - rtlOffset);
-            if (!guard) return false;
-            if (targets.isEmpty()) break;
+            const int want = across(o, global) - across(o, pressGlobal);
+            int allowed = want;
+            QList<Target> group;
+            for (const auto& target : activeTargets)
+            {
+                auto* h = target.handle.data();
+                if (!h || !h->isVisible() || h->orientation() != o) continue;
+                group.append(target);
+                const int pos = across(o, h->splitter()->mapFromGlobal(acrossPoint(o, target.start + want)));
+                const int legal = h->closestLegalPosition(pos) - pos + want;
+                allowed = want > 0 ? qMin(allowed, legal) : qMax(allowed, legal);
+            }
+            for (const auto& target : group)
+            {
+                auto* h = target.handle.data();
+                if (!h || (commit && h->opaqueResize())) continue;
+                const int pos = across(o, h->splitter()->mapFromGlobal(acrossPoint(o, target.start + allowed)));
+                if (commit || h->opaqueResize()) h->moveSplitter(pos);
+                else static_cast<CDockSplitter*>(h->splitter())->setRubberBand(h->closestLegalPosition(pos));
+                if (!guard) return false;
+                if (targets.isEmpty()) return true;
+            }
         }
         return true;
     }
@@ -165,6 +445,7 @@ class DockSplitterHandle : public QSplitterHandle
     void finish()
     {
         pressed = false;
+        pendingSegment = false;
         clearTargets();
         updateHighlight();
         if (mouseGrabber() == this) releaseMouse();
@@ -179,29 +460,35 @@ protected:
         {
             QPainter painter(this);
             painter.setOpacity(highlightOpacity);
-            painter.fillRect(rect(), palette().color(QPalette::Active, QPalette::Highlight));
+            const bool whole = intersectionActive || intersectionHovered || !hoverSpan.isValid();
+            painter.fillRect(whole ? rect() : hoverSpan, palette().color(QPalette::Active, QPalette::Highlight));
         }
     }
 
     void mousePressEvent(QMouseEvent* event) override
     {
+        if (rebuilding) { event->accept(); return; }
         if (event->button() == Qt::LeftButton)
         {
             pressed = true;
             updateHighlight();
-            const auto global = internal::globalPositionOf(event);
-            const auto handles = nearby(global);
+            pressGlobal = internal::globalPositionOf(event);
+            auto handles = nearby(pressGlobal);
+            const bool crossing = !handles.isEmpty();
             setPreview({});
-            for (auto* h : handles)
+            if (!crossing && (event->modifiers() & Qt::ShiftModifier)) handles = lineHandles();
+            if (handles.size() > 1)
             {
-                targets.append({h, global - h->mapToGlobal(QPoint())});
-                h->intersectionActive = true;
-                h->updateHighlight();
-            }
-            if (!targets.isEmpty())
-            {
-                setCursor(Qt::SizeAllCursor);
+                beginTargets(handles);
+                setCursor(crossing ? Qt::SizeAllCursor
+                                   : (orientation() == Qt::Horizontal ? Qt::SplitHCursor : Qt::SplitVCursor));
                 grabMouse();
+                event->accept();
+                return;
+            }
+            if (!crossings().isEmpty())
+            {
+                pendingSegment = true;
                 event->accept();
                 return;
             }
@@ -211,29 +498,52 @@ protected:
 
     void mouseMoveEvent(QMouseEvent* event) override
     {
+        if (rebuilding) { event->accept(); return; }
         pointerHovered = rect().contains(event->pos());
         updateHighlight();
+        const auto global = internal::globalPositionOf(event);
         if (!targets.isEmpty())
         {
             if (!(event->buttons() & Qt::LeftButton)) { finish(); return; }
-            if (!moveTargets(internal::globalPositionOf(event), false)) return;
+            if (!moveTargets(global, false)) return;
             event->accept();
             return;
         }
-        const auto handles = nearby(internal::globalPositionOf(event));
-        setPreview(handles);
-        setCursor(handles.isEmpty()
-            ? (orientation() == Qt::Horizontal ? Qt::SplitHCursor : Qt::SplitVCursor)
-            : Qt::SizeAllCursor);
+        if (pendingSegment)
+        {
+            if (!(event->buttons() & Qt::LeftButton)) { finish(); return; }
+            if ((global - pressGlobal).manhattanLength() >= QApplication::startDragDistance())
+            {
+                pendingSegment = false;
+                startSegmentRebuild();
+            }
+            event->accept();
+            return;
+        }
+        auto handles = nearby(global);
+        const bool crossing = !handles.isEmpty();
+        if (!crossing && (event->modifiers() & Qt::ShiftModifier)) handles = lineHandles();
+        setPreview(handles.size() > 1 ? handles : QList<DockSplitterHandle*>());
+        hoverSpan = handles.size() > 1 ? QRect() : segmentSpan(global);
+        update();
+        setCursor(crossing ? Qt::SizeAllCursor
+                           : (orientation() == Qt::Horizontal ? Qt::SplitHCursor : Qt::SplitVCursor));
         QSplitterHandle::mouseMoveEvent(event);
     }
 
     void mouseReleaseEvent(QMouseEvent* event) override
     {
+        if (rebuilding) { event->accept(); return; }
         if (event->button() == Qt::LeftButton) { pressed = false; updateHighlight(); }
         if (event->button() == Qt::LeftButton && !targets.isEmpty())
         {
             if (!moveTargets(internal::globalPositionOf(event), true)) return;
+            finish();
+            event->accept();
+            return;
+        }
+        if (event->button() == Qt::LeftButton && pendingSegment)
+        {
             finish();
             event->accept();
             return;
@@ -247,6 +557,7 @@ protected:
             || event->type() == QEvent::WindowDeactivate)
         {
             pressed = false;
+            pendingSegment = false;
             intersectionHovered = false;
             pointerHovered = false;
             clearTargets();
