@@ -3,6 +3,7 @@
 #include <QSplitterHandle>
 #include <QKeyEvent>
 #include <QVBoxLayout>
+#include <QLineEdit>
 #include "DockSplitter.h"
 
 using ads::CDockSplitter;
@@ -533,16 +534,19 @@ private slots:
     {
         Grid g;
         auto* seam = g.seam();
+        const int seamY = origin(seam).y();
         const QPoint start = g.leftHalf();
         press(seam, start);
         move(seam, start + QPoint(0, 20), Qt::LeftButton);
         press(seam, start + QPoint(0, 50));
         move(seam, start + QPoint(0, 50), Qt::LeftButton);
-        release(seam, start + QPoint(0, 50));
+        send(seam, QEvent::MouseButtonRelease, start + QPoint(0, 40), Qt::RightButton, Qt::LeftButton, Qt::NoModifier);
         QCOMPARE(g.root.orientation(), Qt::Vertical);
         QCoreApplication::processEvents();
         QCOMPARE(g.root.orientation(), Qt::Horizontal);
         auto* left = g.top->handle(1);
+        QCOMPARE(QWidget::mouseGrabber(), left);
+        QCOMPARE(origin(left).y(), seamY + 20);
         release(left, start + QPoint(0, 20));
         QCOMPARE(QWidget::mouseGrabber(), nullptr);
     }
@@ -1165,6 +1169,189 @@ private slots:
         QCOMPARE(bl->width(), blWidth);
         QVERIFY(closed->isHidden());
         QCOMPARE(closed->parentWidget(), wrapper);
+    }
+
+    void rightToLeftRowsPickThePhysicalSegment()
+    {
+        Grid g;
+        g.root.setLayoutDirection(Qt::RightToLeft);
+        QTest::qWait(10);
+        const int tlHeight = g.tl->height(), trHeight = g.tr->height();
+        const QPoint start = g.leftHalf();
+        auto* left = dragSegment(g.seam(), start, QPoint(0, 20));
+        QVERIFY(left);
+        release(left, start + QPoint(0, 20));
+        QCOMPARE(g.tr->height(), trHeight + 20);
+        QCOMPARE(g.tl->height(), tlHeight);
+    }
+
+    void releaseBeforeRebuildEndsTheDrag_data()
+    {
+        QTest::addColumn<bool>("opaque");
+        QTest::newRow("opaque") << true;
+        QTest::newRow("rubber-band") << false;
+    }
+
+    void releaseBeforeRebuildEndsTheDrag()
+    {
+        QFETCH(bool, opaque);
+        Grid g;
+        for (auto* s : {&g.root, g.top, g.bottom}) s->setOpaqueResize(opaque);
+        const int seamY = origin(g.seam()).y();
+        const QPoint start = g.leftHalf();
+        press(g.seam(), start);
+        move(g.seam(), start + QPoint(0, 20), Qt::LeftButton);
+        release(g.seam(), start + QPoint(0, 30));
+        QCoreApplication::processEvents();
+        QCOMPARE(g.root.orientation(), Qt::Horizontal);
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
+        QCOMPARE(origin(g.top->handle(1)).y(), seamY + 30);
+        QCOMPARE(origin(g.bottom->handle(1)).y(), seamY);
+    }
+
+    void deletionDuringRebuildIsSurvived()
+    {
+        QWidget window;
+        auto* layout = new QVBoxLayout(&window);
+        auto* top = split(Qt::Horizontal, {panel(), panel()});
+        auto* bottom = split(Qt::Horizontal, {panel(), panel()});
+        QPointer<CDockSplitter> root = split(Qt::Vertical, {top, bottom});
+        layout->addWidget(root);
+        window.resize(640, 480);
+        window.show();
+        QTest::qWait(10);
+        for (auto* s : {root.data(), top, bottom})
+            connect(s, &QSplitter::splitterMoved, this, [&root] { delete root.data(); });
+        auto* seam = root->handle(1);
+        const QPoint start(origin(seam).x() + 40, center(seam).y());
+        press(seam, start);
+        move(seam, start + QPoint(0, 20), Qt::LeftButton);
+        QCoreApplication::processEvents();
+        QVERIFY(!root);
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
+    }
+
+    void deletedSnapPartnerIsSkipped()
+    {
+        QWidget window;
+        auto* layout = new QVBoxLayout(&window);
+        auto* top = split(Qt::Horizontal, {panel(), panel()});
+        QPointer<CDockSplitter> bottom = split(Qt::Horizontal, {panel(), panel()});
+        auto* root = split(Qt::Vertical, {top, bottom});
+        layout->addWidget(root);
+        window.resize(640, 480);
+        window.show();
+        QTest::qWait(10);
+        top->setSizes({300, 300});
+        bottom->setSizes({306, 294});
+        QTest::qWait(10);
+        connect(top, &QSplitter::splitterMoved, this, [&bottom] { delete bottom.data(); });
+        auto* handle = top->handle(1);
+        const int partner = origin(bottom->handle(1)).x();
+        const QPoint start = center(handle);
+        press(handle, start);
+        move(handle, start + QPoint(2, 0), Qt::LeftButton);
+        QVERIFY(!bottom);
+        release(handle, start + QPoint(2, 0));
+        QCOMPARE(origin(handle).x(), partner);
+    }
+
+    void hidingDuringShiftRevertEndsTheDrag()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{320, 320}, {320, 320}, {320, 320}});
+        auto* handle = rowAt(root, 0)->handle(1);
+        const QPoint start = center(handle);
+        press(handle, start, Qt::ShiftModifier);
+        move(handle, start + QPoint(-20, 0), Qt::LeftButton, Qt::ShiftModifier);
+        connect(rowAt(root, 1), &QSplitter::splitterMoved, this, [&root] { root.hide(); });
+        move(handle, start + QPoint(-25, 0), Qt::LeftButton);
+        QVERIFY(root.isHidden());
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
+    }
+
+    void clickDoesNotSnapARubberBand()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{300, 300}, {306, 294}});
+        rowAt(root, 0)->setOpaqueResize(false);
+        auto* handle = rowAt(root, 0)->handle(1);
+        const int x = origin(handle).x();
+        const QPoint start = center(handle);
+        press(handle, start);
+        release(handle, start);
+        QCOMPARE(origin(handle).x(), x);
+    }
+
+    void rotationKeepsFocus()
+    {
+        CDockSplitter root(Qt::Vertical);
+        auto* edit = new QLineEdit;
+        edit->setMinimumSize(80, 70);
+        auto* top = split(Qt::Horizontal, {edit, panel(), panel()});
+        auto* bottom = split(Qt::Horizontal, {panel(), panel(), panel()});
+        root.addWidget(top);
+        root.addWidget(bottom);
+        root.resize(700, 480);
+        root.show();
+        QTest::qWait(10);
+        const int topTotal = top->sizes()[0] + top->sizes()[1] + top->sizes()[2];
+        top->setSizes({200, 200, topTotal - 400});
+        const int bottomTotal = bottom->sizes()[0] + bottom->sizes()[1] + bottom->sizes()[2];
+        const int x = top->handle(2)->x();
+        bottom->setSizes({x, 140, bottomTotal - x - 140});
+        QTest::qWait(10);
+        edit->setFocus();
+        QCOMPARE(root.focusWidget(), edit);
+        const QPoint start(origin(root.handle(1)).x() + 40, center(root.handle(1)).y());
+        auto* left = dragSegment(root.handle(1), start, QPoint(0, 20));
+        QVERIFY(left);
+        release(left, start + QPoint(0, 20));
+        QVERIFY(qobject_cast<CDockSplitter*>(top->widget(0)));
+        QCOMPARE(root.focusWidget(), edit);
+    }
+
+    void lineClampKeepsNarrowHandlesAligned_data()
+    {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<bool>("mirrored");
+        QTest::addColumn<bool>("columns");
+        for (const int width : {1, 2, 3, 4})
+        {
+            QTest::addRow("%d", width) << width << false << false;
+            QTest::addRow("%d-rtl", width) << width << true << false;
+            QTest::addRow("%d-columns", width) << width << false << true;
+        }
+    }
+
+    void lineClampKeepsNarrowHandlesAligned()
+    {
+        QFETCH(int, width);
+        QFETCH(bool, mirrored);
+        QFETCH(bool, columns);
+        const Qt::Orientation inner = columns ? Qt::Vertical : Qt::Horizontal;
+        CDockSplitter root(columns ? Qt::Horizontal : Qt::Vertical);
+        if (mirrored) root.setLayoutDirection(Qt::RightToLeft);
+        const QList<CDockSplitter*> rows{split(inner, {panel(), panel()}),
+                                         split(inner, {panel(), columns ? panel(80, 220) : panel(300)})};
+        for (auto* r : rows) root.addWidget(r);
+        for (auto* r : rows) r->setHandleWidth(width);
+        root.setHandleWidth(width);
+        root.resize(640, columns ? 400 : 480);
+        root.show();
+        for (auto* r : rows) r->setSizes(columns ? QList<int>{150, 250} : QList<int>{320, 320});
+        QTest::qWait(10);
+        auto* handle = rows[0]->handle(1);
+        const QPoint start = center(handle);
+        auto at = [inner](const QWidget* w) { return inner == Qt::Horizontal ? origin(w).x() : origin(w).y(); };
+        for (const int d : {-300, 300})
+        {
+            const QPoint delta = inner == Qt::Horizontal ? QPoint(d, 0) : QPoint(0, d);
+            press(handle, center(handle), Qt::ShiftModifier);
+            move(handle, start + delta, Qt::LeftButton, Qt::ShiftModifier);
+            release(handle, start + delta, Qt::ShiftModifier);
+            QCOMPARE(at(rows[0]->handle(1)), at(rows[1]->handle(1)));
+        }
     }
 };
 

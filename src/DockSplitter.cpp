@@ -40,6 +40,7 @@
 #include <QPainter>
 #include <QVariantAnimation>
 #include <QTimer>
+#include <QSignalBlocker>
 #include <QSplitterHandle>
 #include "DockAreaWidget.h"
 #include "DockManager.h"
@@ -104,8 +105,7 @@ CDockSplitter* sideSplitter(Qt::Orientation o, QWidget* w, bool leading)
 
 bool hoistable(QSplitter* s, QWidget* w)
 {
-    auto* x = static_cast<CDockSplitter*>(w);
-    return x->orientation() == s->orientation() && effectiveSplitter(x) == x;
+    return effectiveSplitter(w) == w && static_cast<QSplitter*>(w)->orientation() == s->orientation();
 }
 
 void hoist(QSplitter* s, int index)
@@ -152,6 +152,8 @@ class DockSplitterHandle : public QSplitterHandle
     bool watchingKeys = false;
     bool pendingSegment = false;
     bool rebuilding = false;
+    bool releasedDuringRebuild = false;
+    QPoint releaseGlobal;
     QPoint pressGlobal;
     QRect hoverSpan;
     QPoint hoverGlobal;
@@ -541,10 +543,12 @@ class DockSplitterHandle : public QSplitterHandle
         host->setSizes(pSizes);
         a->setSizes({sSizes[j - 1], sSizes[j]});
         b->setSizes({sSizes[j - 1], sSizes[j]});
+        const QSignalBlocker blockHost(host), blockA(a), blockB(b);
         static_cast<DockSplitterHandle*>(host->handle(1))->moveToGlobal(crossAt);
         static_cast<DockSplitterHandle*>(a->handle(1))->moveToGlobal(seamAt);
         static_cast<DockSplitterHandle*>(b->handle(1))->moveToGlobal(seamAt);
-        return static_cast<DockSplitterHandle*>((t < c.along ? a : b)->handle(1));
+        const bool mirrored = p == Qt::Horizontal && host->isRightToLeft();
+        return static_cast<DockSplitterHandle*>(((t < c.along) != mirrored ? a : b)->handle(1));
     }
 
     void startSegmentRebuild(const QPoint& current)
@@ -560,8 +564,12 @@ class DockSplitterHandle : public QSplitterHandle
         QTimer::singleShot(0, window(), [self, offset, t, press, current] {
             if (!self) return;
             self->rebuilding = false;
+            const bool released = self->releasedDuringRebuild;
+            const QPoint end = released ? self->releaseGlobal : current;
+            self->releasedDuringRebuild = false;
             DockSplitterHandle* cur = self;
             QWidget* top = cur->window();
+            const QPointer<QWidget> focus = top->focusWidget();
             top->setUpdatesEnabled(false);
             auto cs = cur->crossings();
             for (int remaining = cs.size(); remaining > 0 && !cs.isEmpty(); --remaining)
@@ -571,11 +579,12 @@ class DockSplitterHandle : public QSplitterHandle
                 cs = cur->crossings();
             }
             top->setUpdatesEnabled(true);
-            cur->beginSegmentDrag(press, offset, current);
+            if (focus) focus->setFocus();
+            cur->beginSegmentDrag(press, offset, end, released);
         });
     }
 
-    void beginSegmentDrag(const QPoint& press, int offset, const QPoint& current)
+    void beginSegmentDrag(const QPoint& press, int offset, const QPoint& current, bool released)
     {
         pressGlobal = press;
         dragGlobal = press;
@@ -586,7 +595,16 @@ class DockSplitterHandle : public QSplitterHandle
         setLine(lineHandles());
         updateHighlight();
         grabMouse();
-        moveTargets(current, false, QGuiApplication::keyboardModifiers());
+        const auto modifiers = QGuiApplication::keyboardModifiers();
+        if (moveTargets(current, false, modifiers) && released) releaseAt(current, modifiers);
+    }
+
+    void releaseAt(const QPoint& global, Qt::KeyboardModifiers modifiers)
+    {
+        pressed = false;
+        updateHighlight();
+        if (!targets.isEmpty() && !moveTargets(global, true, modifiers)) return;
+        finish();
     }
 
     void setLine(const QList<DockSplitterHandle*>& handles)
@@ -602,7 +620,8 @@ class DockSplitterHandle : public QSplitterHandle
         if (shift == lineJoined) return true;
         lineJoined = shift;
         QPointer<DockSplitterHandle> guard(this);
-        for (const auto& h : line)
+        const auto members = line;
+        for (const auto& h : members)
         {
             if (!h) continue;
             if (shift)
@@ -638,6 +657,13 @@ class DockSplitterHandle : public QSplitterHandle
         }
     }
 
+    int grabMargin() const
+    {
+        const QMargins m = contentsMargins();
+        if (orientation() == Qt::Vertical) return m.top();
+        return splitter()->isRightToLeft() ? -m.left() : m.left();
+    }
+
     int splitterPosition(int global) const
     {
         const Qt::Orientation o = orientation();
@@ -656,7 +682,7 @@ class DockSplitterHandle : public QSplitterHandle
     }
 
     int snappedDelta(const QList<Target>& group, const QList<DockSplitterHandle*>& moving, int want,
-                     QList<DockSplitterHandle*>& snapped) const
+                     QList<QPointer<DockSplitterHandle>>& snapped) const
     {
         int best = SnapDistance + 1;
         int result = want;
@@ -683,7 +709,7 @@ class DockSplitterHandle : public QSplitterHandle
         if (!commit && !syncLine(modifiers & Qt::ShiftModifier)) return false;
         const auto activeTargets = targets;
         QPointer<DockSplitterHandle> guard(this);
-        QList<DockSplitterHandle*> snapped;
+        QList<QPointer<DockSplitterHandle>> snapped;
         for (const Qt::Orientation o : {Qt::Horizontal, Qt::Vertical})
         {
             QList<Target> group;
@@ -696,12 +722,12 @@ class DockSplitterHandle : public QSplitterHandle
                 moving.append(h);
             }
             int want = across(o, global) - across(o, pressGlobal);
-            if (!(modifiers & Qt::ControlModifier)) want = snappedDelta(group, moving, want, snapped);
+            if (want != 0 && !(modifiers & Qt::ControlModifier)) want = snappedDelta(group, moving, want, snapped);
             int allowed = want;
             for (const auto& target : group)
             {
                 auto* h = target.handle.data();
-                const int position = h->splitterPosition(target.start + want);
+                const int position = h->splitterPosition(target.start + want) + h->grabMargin();
                 const int legal = h->closestLegalPosition(position) - position + want;
                 allowed = want > 0 ? qMin(allowed, legal) : qMax(allowed, legal);
             }
@@ -724,7 +750,10 @@ class DockSplitterHandle : public QSplitterHandle
                 if (targets.isEmpty()) return true;
             }
         }
-        setPreview(snapped, true);
+        QList<DockSplitterHandle*> partners;
+        for (const auto& h : snapped)
+            if (h) partners.append(h);
+        setPreview(partners, true);
         return true;
     }
 
@@ -840,16 +869,17 @@ protected:
     {
         if (rebuilding)
         {
+            if (event->button() == Qt::LeftButton)
+            {
+                releasedDuringRebuild = true;
+                releaseGlobal = internal::globalPositionOf(event);
+            }
             event->accept();
             return;
         }
         if (event->button() == Qt::LeftButton)
         {
-            pressed = false;
-            updateHighlight();
-            if (!targets.isEmpty() && !moveTargets(internal::globalPositionOf(event), true, event->modifiers()))
-                return;
-            finish();
+            releaseAt(internal::globalPositionOf(event), event->modifiers());
             event->accept();
             return;
         }
@@ -890,7 +920,7 @@ protected:
             {
                 auto modifiers = QGuiApplication::keyboardModifiers();
                 modifiers.setFlag(Qt::ShiftModifier, shift);
-                moveTargets(dragGlobal, false, modifiers);
+                if (!moveTargets(dragGlobal, false, modifiers)) return false;
             }
         }
         return QSplitterHandle::eventFilter(watched, event);
