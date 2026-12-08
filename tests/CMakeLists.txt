@@ -46,5 +46,6 @@ add_ads_qt_test(OverlayGateTest OverlayGateTest.cpp)
 add_ads_qt_test(TabDragTest TabDragTest.cpp)
 
 add_ads_qt_test(IntersectionResizeTest IntersectionResizeTest.cpp)
+add_ads_qt_test(SeamSegmentTest SeamSegmentTest.cpp)
 
 add_ads_qt_test(PersistentPanelHostTest PersistentPanelHostTest.cpp)
