@@ -1493,6 +1493,39 @@ private slots:
         QCOMPARE(origin(g.top->handle(1)).y(), seamY + 6);
         QCOMPARE(QWidget::mouseGrabber(), nullptr);
     }
+
+    void flattenedCrossingIntoCustomHandlesDragsWhole()
+    {
+        CDockSplitter root(Qt::Vertical);
+        auto *left = panel(), *mid = panel(), *other = panel();
+        auto* nested = split(Qt::Horizontal, {left, mid});
+        auto* near = new PlainHandleSplitter(Qt::Horizontal);
+        near->setChildrenCollapsible(false);
+        near->addWidget(nested);
+        near->addWidget(other);
+        auto* far = split(Qt::Horizontal, {panel(), panel(), panel()});
+        root.addWidget(near);
+        root.addWidget(far);
+        root.resize(700, 480);
+        root.show();
+        QTest::qWait(10);
+        const int hw = near->handleWidth();
+        near->setSizes({300 + hw, near->width() - 300 - 2 * hw});
+        nested->setSizes({150, 150});
+        far->setSizes({150, 400, far->width() - 550 - 2 * hw});
+        root.setUpdatesEnabled(false);
+        QTest::qWait(10);
+        QCOMPARE(origin(nested->handle(1)).x(), origin(far->handle(1)).x());
+        auto* seam = root.handle(1);
+        const int y = origin(seam).y();
+        const QPoint start(origin(seam).x() + 40, center(seam).y());
+        auto* moved = dragSegment(seam, start, QPoint(0, 20));
+        QCOMPARE(moved, seam);
+        release(moved, start + QPoint(0, 20));
+        QCOMPARE(origin(seam).y(), y + 20);
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
+        QVERIFY(!root.updatesEnabled());
+    }
 };
 
 QTEST_MAIN(SeamSegmentTest)

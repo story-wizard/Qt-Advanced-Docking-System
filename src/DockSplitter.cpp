@@ -597,15 +597,18 @@ class DockSplitterHandle : public QSplitterHandle
             QSplitter* origin = cur->splitter();
             QWidget* top = cur->window();
             const QPointer<QWidget> focus = top->focusWidget();
+            const bool updates = top->updatesEnabled();
             top->setUpdatesEnabled(false);
             auto cs = cur->crossings();
             for (int remaining = cs.size(); remaining > 0 && !cs.isEmpty(); --remaining)
             {
                 cur = hoistSides(cur);
-                cur = splitAt(cur->splitter(), cur->splitter()->indexOf(cur), cur->crossings().constFirst(), t);
+                cs = cur->crossings();
+                if (cs.isEmpty()) break;
+                cur = splitAt(cur->splitter(), cur->splitter()->indexOf(cur), cs.constFirst(), t);
                 cs = cur->crossings();
             }
-            top->setUpdatesEnabled(true);
+            top->setUpdatesEnabled(updates);
             const QPointer<DockSplitterHandle> next(cur);
             cur->rebuilding = true;
             Q_EMIT origin->splitterMoved(origin->sizes().constFirst(), 1);
