@@ -689,7 +689,10 @@ private slots:
         const int x = origin(handle).x();
         send(handle, QEvent::MouseButtonPress, start, Qt::RightButton, Qt::RightButton, Qt::NoModifier);
         send(handle, QEvent::MouseButtonRelease, start, Qt::RightButton, Qt::NoButton, Qt::NoModifier);
-        release(handle, start);
+        g.top->setOpaqueResize(false);
+        release(handle, start + QPoint(30, 0));
+        QCOMPARE(origin(handle).x(), x);
+        g.top->setOpaqueResize(true);
         QEvent enter(QEvent::Enter);
         QApplication::sendEvent(handle, &enter);
         QTRY_COMPARE(pixel(handle, QPoint(0, 5)), highlight(handle));

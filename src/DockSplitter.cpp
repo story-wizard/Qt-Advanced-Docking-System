@@ -717,7 +717,7 @@ protected:
             return;
         }
         hover(global, event->modifiers() & Qt::ShiftModifier);
-        QSplitterHandle::mouseMoveEvent(event);
+        event->accept();
     }
 
     void mouseReleaseEvent(QMouseEvent* event) override
@@ -731,19 +731,11 @@ protected:
         {
             pressed = false;
             updateHighlight();
-            if (!targets.isEmpty())
-            {
-                if (!moveTargets(internal::globalPositionOf(event), true, event->modifiers())) return;
-                finish();
-                event->accept();
+            if (!targets.isEmpty() && !moveTargets(internal::globalPositionOf(event), true, event->modifiers()))
                 return;
-            }
-            if (pendingSegment)
-            {
-                finish();
-                event->accept();
-                return;
-            }
+            finish();
+            event->accept();
+            return;
         }
         QSplitterHandle::mouseReleaseEvent(event);
     }
