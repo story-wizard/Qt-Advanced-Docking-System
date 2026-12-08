@@ -557,17 +557,18 @@ class DockSplitterHandle : public QSplitterHandle
         const int t = along(orientation(), pressGlobal);
         const QPoint press = pressGlobal;
         rebuilding = true;
+        releasedDuringRebuild = false;
         pressed = false;
         watchKeys();
         updateHighlight();
         QPointer<DockSplitterHandle> self(this);
         QTimer::singleShot(0, window(), [self, offset, t, press, current] {
-            if (!self) return;
+            if (!self || !self->rebuilding) return;
             self->rebuilding = false;
             const bool released = self->releasedDuringRebuild;
             const QPoint end = released ? self->releaseGlobal : current;
-            self->releasedDuringRebuild = false;
             DockSplitterHandle* cur = self;
+            QSplitter* origin = cur->splitter();
             QWidget* top = cur->window();
             const QPointer<QWidget> focus = top->focusWidget();
             top->setUpdatesEnabled(false);
@@ -580,7 +581,9 @@ class DockSplitterHandle : public QSplitterHandle
             }
             top->setUpdatesEnabled(true);
             if (focus) focus->setFocus();
-            cur->beginSegmentDrag(press, offset, end, released);
+            const QPointer<DockSplitterHandle> next(cur);
+            Q_EMIT origin->splitterMoved(origin->sizes().constFirst(), 1);
+            if (next) next->beginSegmentDrag(press, offset, end, released);
         });
     }
 
@@ -642,7 +645,7 @@ class DockSplitterHandle : public QSplitterHandle
             h->intersectionActive = false;
             h->updateHighlight();
             if (h->opaqueResize()) h->moveToGlobal(start);
-            if (!guard) return false;
+            if (!guard || !pressed) return false;
         }
         return true;
     }
@@ -682,11 +685,10 @@ class DockSplitterHandle : public QSplitterHandle
     }
 
     int snappedDelta(const QList<Target>& group, const QList<DockSplitterHandle*>& moving, int want,
-                     QList<QPointer<DockSplitterHandle>>& snapped) const
+                     DockSplitterHandle*& partner) const
     {
         int best = SnapDistance + 1;
         int result = want;
-        DockSplitterHandle* partner = nullptr;
         for (const auto& target : group)
         {
             for (auto* q : target.handle->collinearNeighbors())
@@ -699,7 +701,6 @@ class DockSplitterHandle : public QSplitterHandle
                 result = want + d;
             }
         }
-        if (partner) snapped.append(partner);
         return result;
     }
 
@@ -722,7 +723,8 @@ class DockSplitterHandle : public QSplitterHandle
                 moving.append(h);
             }
             int want = across(o, global) - across(o, pressGlobal);
-            if (want != 0 && !(modifiers & Qt::ControlModifier)) want = snappedDelta(group, moving, want, snapped);
+            DockSplitterHandle* partner = nullptr;
+            if (want != 0 && !(modifiers & Qt::ControlModifier)) want = snappedDelta(group, moving, want, partner);
             int allowed = want;
             for (const auto& target : group)
             {
@@ -731,6 +733,7 @@ class DockSplitterHandle : public QSplitterHandle
                 const int legal = h->closestLegalPosition(position) - position + want;
                 allowed = want > 0 ? qMin(allowed, legal) : qMax(allowed, legal);
             }
+            if (partner && allowed == want) snapped.append(partner);
             for (const auto& target : group)
             {
                 auto* h = target.handle.data();
@@ -760,6 +763,7 @@ class DockSplitterHandle : public QSplitterHandle
     void finish()
     {
         pressed = false;
+        rebuilding = false;
         watchKeys();
         pendingSegment = false;
         line.clear();
@@ -920,7 +924,7 @@ protected:
             {
                 auto modifiers = QGuiApplication::keyboardModifiers();
                 modifiers.setFlag(Qt::ShiftModifier, shift);
-                if (!moveTargets(dragGlobal, false, modifiers)) return false;
+                if (!moveTargets(dragGlobal, false, modifiers)) return true;
             }
         }
         return QSplitterHandle::eventFilter(watched, event);

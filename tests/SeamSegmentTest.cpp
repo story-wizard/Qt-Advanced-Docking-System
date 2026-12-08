@@ -1071,7 +1071,7 @@ private slots:
         press(handle, start, Qt::ShiftModifier);
         move(handle, start + QPoint(-20, 0), Qt::LeftButton, Qt::ShiftModifier);
         connect(bottom, &QSplitter::splitterMoved, this, [&root] { delete root.data(); });
-        if (byKey) key(&window, QEvent::KeyRelease, Qt::Key_Shift);
+        if (byKey) key(top->widget(0), QEvent::KeyRelease, Qt::Key_Shift);
         else move(handle, start + QPoint(-25, 0), Qt::LeftButton);
         QVERIFY(!root);
         QCOMPARE(QWidget::mouseGrabber(), nullptr);
@@ -1209,8 +1209,16 @@ private slots:
         QCOMPARE(origin(g.bottom->handle(1)).y(), seamY);
     }
 
+    void deletionDuringRebuildIsSurvived_data()
+    {
+        QTest::addColumn<bool>("onRotation");
+        QTest::newRow("rotation") << true;
+        QTest::newRow("first-move") << false;
+    }
+
     void deletionDuringRebuildIsSurvived()
     {
+        QFETCH(bool, onRotation);
         QWidget window;
         auto* layout = new QVBoxLayout(&window);
         auto* top = split(Qt::Horizontal, {panel(), panel()});
@@ -1220,7 +1228,8 @@ private slots:
         window.resize(640, 480);
         window.show();
         QTest::qWait(10);
-        for (auto* s : {root.data(), top, bottom})
+        const QList<QSplitter*> watched = onRotation ? QList<QSplitter*>{root.data()} : QList<QSplitter*>{top, bottom};
+        for (auto* s : watched)
             connect(s, &QSplitter::splitterMoved, this, [&root] { delete root.data(); });
         auto* seam = root->handle(1);
         const QPoint start(origin(seam).x() + 40, center(seam).y());
@@ -1264,9 +1273,11 @@ private slots:
         const QPoint start = center(handle);
         press(handle, start, Qt::ShiftModifier);
         move(handle, start + QPoint(-20, 0), Qt::LeftButton, Qt::ShiftModifier);
+        const int last = origin(rowAt(root, 2)->handle(1)).x();
         connect(rowAt(root, 1), &QSplitter::splitterMoved, this, [&root] { root.hide(); });
         move(handle, start + QPoint(-25, 0), Qt::LeftButton);
         QVERIFY(root.isHidden());
+        QCOMPARE(origin(rowAt(root, 2)->handle(1)).x(), last);
         QCOMPARE(QWidget::mouseGrabber(), nullptr);
     }
 
@@ -1352,6 +1363,68 @@ private slots:
             release(handle, start + delta, Qt::ShiftModifier);
             QCOMPARE(at(rows[0]->handle(1)), at(rows[1]->handle(1)));
         }
+    }
+
+    void rebuildIsDroppedWhenTheDragEnds_data()
+    {
+        QTest::addColumn<int>("type");
+        QTest::newRow("ungrab") << int(QEvent::UngrabMouse);
+        QTest::newRow("deactivate") << int(QEvent::WindowDeactivate);
+    }
+
+    void rebuildIsDroppedWhenTheDragEnds()
+    {
+        QFETCH(int, type);
+        Grid g;
+        const QPoint start = g.leftHalf();
+        press(g.seam(), start);
+        move(g.seam(), start + QPoint(0, 20), Qt::LeftButton);
+        QEvent end(static_cast<QEvent::Type>(type));
+        QApplication::sendEvent(g.seam(), &end);
+        QCoreApplication::processEvents();
+        QCOMPARE(g.root.orientation(), Qt::Vertical);
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
+    }
+
+    void rebuildIsDroppedWhenTheRowIsRemoved()
+    {
+        Grid g;
+        const QPoint start = g.leftHalf();
+        press(g.seam(), start);
+        move(g.seam(), start + QPoint(0, 20), Qt::LeftButton);
+        delete g.top;
+        QCoreApplication::processEvents();
+        QCOMPARE(g.root.count(), 1);
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
+    }
+
+    void rotationReportsAMove()
+    {
+        Grid g;
+        int moves = 0;
+        connect(&g.root, &QSplitter::splitterMoved, this, [&moves] { ++moves; });
+        const QPoint start = g.leftHalf();
+        auto* left = dragSegment(g.seam(), start, QPoint(0, 20));
+        QVERIFY(left);
+        QCOMPARE(moves, 1);
+        release(left, start + QPoint(0, 20));
+    }
+
+    void unreachableSnapPartnerStaysDark()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{300, 300}, {306, 294}});
+        auto* top = rowAt(root, 0);
+        top->widget(1)->setMinimumWidth(top->widget(1)->width() - 2);
+        auto* handle = top->handle(1);
+        auto* partner = rowAt(root, 1)->handle(1);
+        const int x = origin(handle).x();
+        const QPoint start = center(handle);
+        press(handle, start);
+        move(handle, start + QPoint(3, 0), Qt::LeftButton);
+        QCOMPARE(origin(handle).x(), x + 2);
+        QVERIFY(pixel(partner, QPoint(0, 1)) != highlight(partner));
+        release(handle, start + QPoint(3, 0));
     }
 };
 
