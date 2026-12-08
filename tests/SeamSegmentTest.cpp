@@ -1426,6 +1426,73 @@ private slots:
         QVERIFY(pixel(partner, QPoint(0, 1)) != highlight(partner));
         release(handle, start + QPoint(3, 0));
     }
+
+    void nestedRowDividerCrossesTheSeam_data()
+    {
+        QTest::addColumn<bool>("nestedAbove");
+        QTest::newRow("above") << true;
+        QTest::newRow("below") << false;
+    }
+
+    void nestedRowDividerCrossesTheSeam()
+    {
+        QFETCH(bool, nestedAbove);
+        CDockSplitter root(Qt::Vertical);
+        auto *left = panel(), *mid = panel(), *other = panel();
+        auto *farLeft = panel(), *farMid = panel(), *farRight = panel();
+        auto* nested = split(Qt::Horizontal, {left, mid});
+        auto* near = split(Qt::Horizontal, {nested, other});
+        auto* far = split(Qt::Horizontal, {farLeft, farMid, farRight});
+        root.addWidget(nestedAbove ? near : far);
+        root.addWidget(nestedAbove ? far : near);
+        root.resize(700, 480);
+        root.show();
+        QTest::qWait(10);
+        const int hw = near->handleWidth();
+        near->setSizes({300 + hw, near->width() - 300 - 2 * hw});
+        nested->setSizes({150, 150});
+        far->setSizes({150, 400, far->width() - 550 - 2 * hw});
+        QTest::qWait(10);
+        QCOMPARE(origin(nested->handle(1)).x(), origin(far->handle(1)).x());
+        QVERIFY(qAbs(origin(near->handle(1)).x() - origin(far->handle(2)).x()) > 2);
+        const int leftHeight = left->height(), midHeight = mid->height();
+        const int farLeftHeight = farLeft->height(), farMidHeight = farMid->height();
+        auto* seam = root.handle(1);
+        const QPoint start(origin(seam).x() + 40, center(seam).y());
+        auto* moved = dragSegment(seam, start, QPoint(0, 20));
+        QVERIFY(moved);
+        release(moved, start + QPoint(0, 20));
+        QCOMPARE(left->height(), leftHeight + (nestedAbove ? 20 : -20));
+        QCOMPARE(farLeft->height(), farLeftHeight + (nestedAbove ? -20 : 20));
+        QCOMPARE(mid->height(), midHeight);
+        QCOMPARE(farMid->height(), farMidHeight);
+        QVERIFY(!left->parentWidget()->isAncestorOf(mid));
+    }
+
+    void hidingDuringRotationReportCancelsTheDrag()
+    {
+        Grid g;
+        connect(&g.root, &QSplitter::splitterMoved, this, [&g] { g.root.hide(); });
+        const QPoint start = g.leftHalf();
+        press(g.seam(), start);
+        move(g.seam(), start + QPoint(0, 20), Qt::LeftButton);
+        QCoreApplication::processEvents();
+        QVERIFY(g.root.isHidden());
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
+    }
+
+    void releaseModifiersSurviveTheRebuild()
+    {
+        Grid g;
+        const int seamY = origin(g.seam()).y();
+        const QPoint start = g.leftHalf();
+        press(g.seam(), start);
+        move(g.seam(), start + QPoint(0, 20), Qt::LeftButton);
+        release(g.seam(), start + QPoint(0, 6), Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(origin(g.top->handle(1)).y(), seamY + 6);
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
+    }
 };
 
 QTEST_MAIN(SeamSegmentTest)
