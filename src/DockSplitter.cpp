@@ -420,8 +420,8 @@ class DockSplitterHandle : public QSplitterHandle
         for (auto it = hidden.cbegin(); it != hidden.cend(); ++it) it.key()->setVisible(!it.value());
         auto place = [](QSplitter* x, int index, Qt::Orientation axis, int global) {
             if (!x || index < 1 || index >= x->count()) return;
-            auto* h = static_cast<DockSplitterHandle*>(x->handle(index));
-            h->moveSplitter(across(axis, x->mapFromGlobal(acrossPoint(axis, global))));
+            Q_UNUSED(axis);
+            static_cast<DockSplitterHandle*>(x->handle(index))->moveToGlobal(global);
         };
         QSplitter* host = qobject_cast<QSplitter*>(aOuter->parentWidget());
         if (host) place(host, host->indexOf(aOuter) + 1, p, crossAt);
@@ -486,6 +486,17 @@ class DockSplitterHandle : public QSplitterHandle
         }
     }
 
+    void moveToGlobal(int global)
+    {
+        const Qt::Orientation o = orientation();
+        QPointer<DockSplitterHandle> guard(this);
+        const int pos = across(o, splitter()->mapFromGlobal(acrossPoint(o, global)));
+        moveSplitter(pos);
+        if (!guard) return;
+        const int error = global - across(o, mapToGlobal(QPoint()));
+        if (error != 0) moveSplitter(pos + error);
+    }
+
     bool moveTargets(const QPoint& global, bool commit)
     {
         const auto activeTargets = targets;
@@ -540,7 +551,7 @@ class DockSplitterHandle : public QSplitterHandle
                 auto* h = target.handle.data();
                 if (!h || (commit && h->opaqueResize())) continue;
                 const int pos = across(o, h->splitter()->mapFromGlobal(acrossPoint(o, target.start + allowed)));
-                if (commit || h->opaqueResize()) h->moveSplitter(pos);
+                if (commit || h->opaqueResize()) h->moveToGlobal(target.start + allowed);
                 else static_cast<CDockSplitter*>(h->splitter())->setRubberBand(h->closestLegalPosition(pos));
                 if (!guard) return false;
                 if (targets.isEmpty()) return true;
