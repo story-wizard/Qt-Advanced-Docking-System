@@ -344,6 +344,8 @@ class DockSplitterHandle : public QSplitterHandle
         const Qt::Orientation p = a->orientation();
         const int hw = s->handleWidth();
         const QList<int> sSizes = s->sizes();
+        const int seamAt = across(o, s->handle(j)->mapToGlobal(QPoint()));
+        const int crossAt = across(p, a->handle(c.a)->mapToGlobal(QPoint()));
         QHash<QWidget*, bool> hidden;
         QList<QWidget*> created;
         auto take = [&](QSplitter* x, int from, int to, QList<int>* sizes) {
@@ -416,6 +418,17 @@ class DockSplitterHandle : public QSplitterHandle
         b->setSizes(lrSizes);
         for (int i = created.size() - 1; i >= 0; --i) created[i]->show();
         for (auto it = hidden.cbegin(); it != hidden.cend(); ++it) it.key()->setVisible(!it.value());
+        auto place = [](QSplitter* x, int index, Qt::Orientation axis, int global) {
+            if (!x || index < 1 || index >= x->count()) return;
+            auto* h = static_cast<DockSplitterHandle*>(x->handle(index));
+            h->moveSplitter(across(axis, x->mapFromGlobal(acrossPoint(axis, global))));
+        };
+        QSplitter* host = qobject_cast<QSplitter*>(aOuter->parentWidget());
+        if (host) place(host, host->indexOf(aOuter) + 1, p, crossAt);
+        place(a, 1, o, seamAt);
+        place(b, 1, o, seamAt);
+        qInfo().noquote() << "SEAMPROTO placed seam" << seamAt << "->" << across(o, a->handle(1)->mapToGlobal(QPoint()))
+                          << across(o, b->handle(1)->mapToGlobal(QPoint())) << "cross" << crossAt;
         return static_cast<DockSplitterHandle*>((t < c.along ? a : b)->handle(1));
     }
 
@@ -661,6 +674,15 @@ protected:
         if (event->button() == Qt::LeftButton && !targets.isEmpty())
         {
             if (!moveTargets(internal::globalPositionOf(event), true)) return;
+            {
+                QString line;
+                for (const auto& target : targets)
+                    if (target.handle)
+                        for (auto* q : target.handle->collinearNeighbors())
+                            line += QStringLiteral(" %1 vs %2").arg(across(target.handle->orientation(), target.handle->mapToGlobal(QPoint())))
+                                        .arg(across(q->orientation(), q->mapToGlobal(QPoint())));
+                qInfo().noquote() << "SEAMPROTO release" << line;
+            }
             finish();
             event->accept();
             return;
