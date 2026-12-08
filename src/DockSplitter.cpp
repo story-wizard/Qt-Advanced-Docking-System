@@ -34,6 +34,7 @@
 #include <QDebug>
 #include <QChildEvent>
 #include <QCursor>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QVariant>
 #include <QMouseEvent>
@@ -328,60 +329,55 @@ class DockSplitterHandle : public QSplitterHandle
         const Qt::Orientation p = a->orientation();
         const int hw = s->handleWidth();
         const QList<int> sSizes = s->sizes();
-        struct Part
-        {
-            QList<QWidget*> widgets;
-            QList<int> sizes;
-        };
         QHash<QWidget*, bool> hidden;
-        auto part = [&](QSplitter* x, int from, int to) {
-            const QList<int> sizes = x->sizes();
-            Part r;
+        QList<QWidget*> created;
+        auto take = [&](QSplitter* x, int from, int to, QList<int>* sizes) {
+            const QList<int> all = x->sizes();
+            QList<QWidget*> r;
             for (int i = from; i < to; ++i)
             {
-                r.widgets.append(x->widget(i));
-                r.sizes.append(sizes[i]);
+                r.append(x->widget(i));
+                if (sizes) sizes->append(all[i]);
                 hidden.insert(x->widget(i), x->widget(i)->isHidden());
             }
             return r;
         };
-        const Part aL = part(a, 0, c.a), aR = part(a, c.a, a->count());
-        const Part bL = part(b, 0, c.b), bR = part(b, c.b, b->count());
-        auto extent = [&](const Part& pt) {
+        auto extent = [&](const QList<QWidget*>& ws, const QList<int>& sizes) {
             int sum = 0, visible = 0;
-            for (int i = 0; i < pt.widgets.size(); ++i)
-                if (!hidden.value(pt.widgets[i]))
+            for (int i = 0; i < ws.size(); ++i)
+                if (!hidden.value(ws[i]))
                 {
-                    sum += pt.sizes[i];
+                    sum += sizes[i];
                     ++visible;
                 }
             return sum + qMax(0, visible - 1) * hw;
         };
-        QList<QWidget*> created;
-        auto build = [&](const Part& pt) -> QWidget* {
-            if (pt.widgets.size() == 1) return pt.widgets.first();
+        auto wrap = [&](const QList<QWidget*>& ws, const QList<int>& sizes) -> QWidget* {
+            if (ws.size() == 1) return ws.first();
             auto* w = makeDockSplitter(p);
-            for (auto* x : pt.widgets) w->addWidget(x);
-            w->setSizes(pt.sizes);
+            for (auto* x : ws) w->addWidget(x);
+            w->setSizes(sizes);
             created.append(w);
             return w;
         };
-        QWidget* parts[4] = {build(aL), build(bL), build(aR), build(bR)};
-        auto* left = makeDockSplitter(o);
-        left->addWidget(parts[0]);
-        left->addWidget(parts[1]);
-        auto* right = makeDockSplitter(o);
-        right->addWidget(parts[2]);
-        right->addWidget(parts[3]);
-        created << left << right;
-        const QList<int> pSizes{extent(aL), extent(aR)};
-        if (aOuter == a && bOuter == b && s->count() == 2)
+        QList<int> alSizes, arSizes, blSizes, brSizes;
+        const auto al = take(a, 0, c.a, &alSizes);
+        const auto ar = take(a, c.a, a->count(), &arSizes);
+        const auto bl = take(b, 0, c.b, &blSizes);
+        const auto br = take(b, c.b, b->count(), &brSizes);
+        const QList<int> pSizes{extent(al, alSizes), extent(ar, arSizes)};
+        QWidget* movedAR = wrap(ar, arSizes);
+        QWidget* movedBL = wrap(bl, blSizes);
+        if (al.size() > 1) a->insertWidget(0, wrap(al, alSizes));
+        if (br.size() > 1) b->insertWidget(0, wrap(br, brSizes));
+        a->setOrientation(o);
+        b->setOrientation(o);
+        a->addWidget(movedBL);
+        b->insertWidget(0, movedAR);
+        const QList<int> lrSizes{sSizes[j - 1], sSizes[j]};
+        if (s->count() == 2)
         {
-            delete a;
-            delete b;
             s->setOrientation(p);
-            s->addWidget(left);
-            s->addWidget(right);
             s->setSizes(pSizes);
         }
         else
@@ -389,31 +385,23 @@ class DockSplitterHandle : public QSplitterHandle
             QHash<QWidget*, int> before;
             for (int i = 0; i < s->count(); ++i) before.insert(s->widget(i), sSizes[i]);
             auto* host = makeDockSplitter(p);
-            host->addWidget(left);
-            host->addWidget(right);
             created.append(host);
-            const bool keepA = aOuter != a, keepB = bOuter != b;
-            delete a;
-            delete b;
-            if (keepA) aOuter->hide();
-            else aOuter = nullptr;
-            if (keepB) bOuter->hide();
-            else bOuter = nullptr;
-            const int at = aOuter ? s->indexOf(aOuter) + 1 : (bOuter ? s->indexOf(bOuter) : j - 1);
-            s->insertWidget(at, host);
+            hidden.insert(aOuter, false);
+            hidden.insert(bOuter, false);
+            host->addWidget(aOuter);
+            host->addWidget(bOuter);
+            s->insertWidget(j - 1, host);
             before.insert(host, sSizes[j - 1] + hw + sSizes[j]);
             QList<int> next;
-            for (int i = 0; i < s->count(); ++i)
-                next.append(s->widget(i)->isHidden() && s->widget(i) != host ? 0 : before.value(s->widget(i)));
+            for (int i = 0; i < s->count(); ++i) next.append(before.value(s->widget(i)));
             s->setSizes(next);
             host->setSizes(pSizes);
         }
-        const QList<int> lrSizes{sSizes[j - 1], sSizes[j]};
-        left->setSizes(lrSizes);
-        right->setSizes(lrSizes);
+        a->setSizes(lrSizes);
+        b->setSizes(lrSizes);
         for (int i = created.size() - 1; i >= 0; --i) created[i]->show();
         for (auto it = hidden.cbegin(); it != hidden.cend(); ++it) it.key()->setVisible(!it.value());
-        return static_cast<DockSplitterHandle*>((t < c.along ? left : right)->handle(1));
+        return static_cast<DockSplitterHandle*>((t < c.along ? a : b)->handle(1));
     }
 
     void startSegmentRebuild()
@@ -435,12 +423,15 @@ class DockSplitterHandle : public QSplitterHandle
             if (!cur) return;
             QWidget* window = s->window();
             window->setUpdatesEnabled(false);
+            QElapsedTimer timer;
+            timer.start();
             for (int guard = 0; guard < 16; ++guard)
             {
                 const auto cs = cur->crossings();
                 if (cs.isEmpty()) break;
                 cur = splitAt(cur->splitter(), handleIndex(cur->splitter(), cur), cs.first(), t);
             }
+            qInfo().noquote() << "SEAMPROTO rebuild ms=" << timer.nsecsElapsed() / 1e6;
             window->setUpdatesEnabled(true);
             cur->beginSegmentDrag(press, offset);
         });
