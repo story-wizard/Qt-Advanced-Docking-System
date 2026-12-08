@@ -1,6 +1,7 @@
 #include <QtTest>
 #include <QPointer>
 #include <QSplitterHandle>
+#include <QKeyEvent>
 #include <QVBoxLayout>
 #include "DockSplitter.h"
 
@@ -764,6 +765,103 @@ private slots:
         move(handle, start + QPoint(17, 0), Qt::LeftButton);
         release(handle, start + QPoint(17, 0));
         QCOMPARE(origin(handle).x(), x + 17);
+    }
+
+    static void key(QWidget* target, QEvent::Type type, int code)
+    {
+        QKeyEvent event(type, code, type == QEvent::KeyPress ? Qt::ShiftModifier : Qt::NoModifier);
+        QApplication::sendEvent(target, &event);
+    }
+
+    void shiftKeyLightsTheLineWhileHovering()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{320, 320}, {320, 320}, {320, 320}});
+        auto* first = rowAt(root, 0)->handle(1);
+        auto* last = rowAt(root, 2)->handle(1);
+        const QRgb lit = highlight(first);
+        move(first, center(first), Qt::NoButton);
+        QTRY_COMPARE(pixel(first, QPoint(0, 5)), lit);
+        key(&root, QEvent::KeyPress, Qt::Key_A);
+        QVERIFY(pixel(last, QPoint(0, 5)) != lit);
+        key(&root, QEvent::KeyPress, Qt::Key_Shift);
+        QCOMPARE(pixel(last, QPoint(0, 5)), lit);
+        key(&root, QEvent::KeyRelease, Qt::Key_Shift);
+        QTRY_VERIFY(pixel(last, QPoint(0, 5)) != lit);
+
+        press(first, center(first));
+        key(&root, QEvent::KeyPress, Qt::Key_Shift);
+        QVERIFY(pixel(last, QPoint(0, 5)) != lit);
+        release(first, center(first));
+        key(&root, QEvent::KeyRelease, Qt::Key_Shift);
+
+        QEvent leave(QEvent::Leave);
+        QApplication::sendEvent(first, &leave);
+        key(&root, QEvent::KeyPress, Qt::Key_Shift);
+        QTest::qWait(400);
+        QVERIFY(pixel(last, QPoint(0, 5)) != lit);
+    }
+
+    void shiftKeyDuringRebuildIsIgnored()
+    {
+        Grid g;
+        auto* seam = g.seam();
+        const QPoint start = g.leftHalf();
+        move(seam, start, Qt::NoButton);
+        press(seam, start);
+        move(seam, start + QPoint(15, 0), Qt::LeftButton);
+        key(&g.root, QEvent::KeyPress, Qt::Key_Shift);
+        QCoreApplication::processEvents();
+        QCOMPARE(g.root.orientation(), Qt::Horizontal);
+        release(g.top->handle(1), start + QPoint(15, 0));
+    }
+
+    void junctionStaysLitOnTheLine()
+    {
+        Grid g;
+        auto* top = g.top->handle(1);
+        auto* seam = g.seam();
+        const QRgb lit = highlight(seam);
+        const int jx = origin(top).x() - origin(seam).x();
+        move(top, center(top), Qt::NoButton, Qt::ShiftModifier);
+        QTRY_COMPARE(pixel(seam, QPoint(jx, 0)), lit);
+        QVERIFY(pixel(seam, QPoint(jx - 20, 0)) != lit);
+        const QPoint start = center(top);
+        press(top, start, Qt::ShiftModifier);
+        move(top, start + QPoint(-40, 0), Qt::LeftButton, Qt::ShiftModifier);
+        QTRY_COMPARE(pixel(seam, QPoint(jx - 40, 0)), lit);
+        QVERIFY(pixel(seam, QPoint(jx, 0)) != lit);
+        release(top, start + QPoint(-40, 0), Qt::ShiftModifier);
+        QTRY_VERIFY(pixel(seam, QPoint(jx - 40, 0)) != lit);
+    }
+
+    void crossingDragLightsTheJunction()
+    {
+        Grid g;
+        auto* seam = g.seam();
+        auto* top = g.top->handle(1);
+        const QRgb lit = highlight(seam);
+        const QPoint crossing(center(top).x(), center(seam).y());
+        press(seam, crossing);
+        move(seam, crossing + QPoint(20, 20), Qt::LeftButton);
+        QTRY_COMPARE(pixel(seam, QPoint(origin(top).x() - origin(seam).x(), 0)), lit);
+        release(seam, crossing + QPoint(20, 20));
+    }
+
+
+    void misalignedCrossingIsNotBridged()
+    {
+        Grid g;
+        const int total = g.bottom->sizes()[0] + g.bottom->sizes()[1];
+        g.bottom->setSizes({g.top->sizes()[0] + 4, total - g.top->sizes()[0] - 4});
+        QTest::qWait(10);
+        auto* seam = g.seam();
+        auto* top = g.top->handle(1);
+        QCOMPARE(origin(g.bottom->handle(1)).x(), origin(top).x() + 4);
+        const QPoint crossing(center(top).x() + 2, center(seam).y());
+        move(seam, crossing, Qt::NoButton);
+        QTRY_COMPARE(pixel(top, QPoint(0, 5)), highlight(seam));
+        QTRY_COMPARE(pixel(seam, QPoint(origin(top).x() - origin(seam).x(), 0)), highlight(seam));
     }
 };
 

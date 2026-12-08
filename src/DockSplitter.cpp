@@ -34,6 +34,7 @@
 #include <QChildEvent>
 #include <QHash>
 #include <QVariant>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPointer>
 #include <QPainter>
@@ -113,6 +114,7 @@ class DockSplitterHandle : public QSplitterHandle
     bool rebuilding = false;
     QPoint pressGlobal;
     QRect hoverSpan;
+    QPoint hoverGlobal;
     QVariantAnimation highlightAnimation;
     QTimer highlightDelay;
     qreal highlightOpacity = 0.0;
@@ -125,6 +127,7 @@ class DockSplitterHandle : public QSplitterHandle
 
     void updateHighlight()
     {
+        updateJunctions();
         const bool visible = intersectionActive || intersectionHovered || pointerHovered || pressed;
         if (visible == highlightVisible) return;
         highlightVisible = visible;
@@ -151,6 +154,7 @@ class DockSplitterHandle : public QSplitterHandle
         highlightAnimation.stop();
         highlightOpacity = 1.0;
         update();
+        updateJunctions();
     }
 
     void setPreview(const QList<DockSplitterHandle*>& handles, bool immediate = false)
@@ -280,6 +284,72 @@ class DockSplitterHandle : public QSplitterHandle
                 result.append(h);
         }
         return result;
+    }
+
+    bool lit() const { return intersectionActive || intersectionHovered; }
+
+    QRect bridgeGap(const DockSplitterHandle* a, const DockSplitterHandle* b) const
+    {
+        const QRect ga(a->mapToGlobal(QPoint()), a->size());
+        const QRect gb(b->mapToGlobal(QPoint()), b->size());
+        const QRect gap = a->orientation() == Qt::Horizontal
+            ? QRect(QPoint(ga.left(), ga.bottom() + 1), QPoint(ga.right(), gb.top() - 1))
+            : QRect(QPoint(ga.right() + 1, ga.top()), QPoint(gb.left() - 1, ga.bottom()));
+        return gap.translated(-mapToGlobal(QPoint())).intersected(rect());
+    }
+
+    bool paintsWhole() const { return lit() || !hoverSpan.isValid(); }
+
+    QList<QPair<DockSplitterHandle*, DockSplitterHandle*>> bridges() const
+    {
+        QList<DockSplitterHandle*> line;
+        for (auto* h : allHandles())
+            if (h->orientation() != orientation() && h->highlightOpacity > 0.0 && h->paintsWhole()) line.append(h);
+        QList<QPair<DockSplitterHandle*, DockSplitterHandle*>> result;
+        for (auto* a : line)
+        {
+            const int end = a->alongExtent().second;
+            const int gap = a->splitter()->handleWidth() + 2;
+            for (auto* b : line)
+            {
+                const int start = b->alongExtent().first;
+                if (start <= end || start - end > gap || qAbs(centerAcross(b) - centerAcross(a)) > AlignTolerance)
+                    continue;
+                if (!bridgeGap(a, b).isEmpty()) result.append(qMakePair(a, b));
+            }
+        }
+        return result;
+    }
+
+    void updateJunctions()
+    {
+        const int reach = splitter()->handleWidth() + 2;
+        const QRect mine = QRect(mapToGlobal(QPoint()), size()).adjusted(-reach, -reach, reach, reach);
+        for (auto* k : allHandles())
+            if (k->orientation() != orientation() && QRect(k->mapToGlobal(QPoint()), k->size()).intersects(mine))
+                k->update();
+    }
+
+    void setPointerHovered(bool hovered)
+    {
+        if (hovered == pointerHovered) return;
+        pointerHovered = hovered;
+        if (hovered) qApp->installEventFilter(this);
+        else qApp->removeEventFilter(this);
+    }
+
+    void hover(const QPoint& global, bool shift)
+    {
+        hoverGlobal = global;
+        auto handles = nearby(global);
+        const bool crossing = !handles.isEmpty();
+        const bool line = !crossing && shift;
+        if (line) handles = lineHandles();
+        setPreview(handles, line && highlightOpacity > 0.0);
+        hoverSpan = crossing || line ? QRect() : segmentSpan(global);
+        update();
+        updateJunctions();
+        setCursor(crossing ? Qt::SizeAllCursor : splitCursor());
     }
 
     QList<Crossing> crossings() const
@@ -563,12 +633,18 @@ protected:
     void paintEvent(QPaintEvent* event) override
     {
         QSplitterHandle::paintEvent(event);
+        QPainter painter(this);
+        const QColor color = palette().color(QPalette::Active, QPalette::Highlight);
         if (highlightOpacity > 0.0)
         {
-            QPainter painter(this);
             painter.setOpacity(highlightOpacity);
             const bool whole = intersectionActive || intersectionHovered || !hoverSpan.isValid();
-            painter.fillRect(whole ? rect() : hoverSpan, palette().color(QPalette::Active, QPalette::Highlight));
+            painter.fillRect(whole ? rect() : hoverSpan, color);
+        }
+        for (const auto& bridge : bridges())
+        {
+            painter.setOpacity(qMin(bridge.first->highlightOpacity, bridge.second->highlightOpacity));
+            painter.fillRect(bridgeGap(bridge.first, bridge.second), color);
         }
     }
 
@@ -611,7 +687,7 @@ protected:
             event->accept();
             return;
         }
-        pointerHovered = rect().contains(event->pos());
+        setPointerHovered(rect().contains(event->pos()));
         updateHighlight();
         const auto global = internal::globalPositionOf(event);
         if (!targets.isEmpty())
@@ -640,14 +716,7 @@ protected:
             event->accept();
             return;
         }
-        auto handles = nearby(global);
-        const bool crossing = !handles.isEmpty();
-        const bool line = !crossing && (event->modifiers() & Qt::ShiftModifier);
-        if (line) handles = lineHandles();
-        setPreview(handles);
-        hoverSpan = crossing || line ? QRect() : segmentSpan(global);
-        update();
-        setCursor(crossing ? Qt::SizeAllCursor : splitCursor());
+        hover(global, event->modifiers() & Qt::ShiftModifier);
         QSplitterHandle::mouseMoveEvent(event);
     }
 
@@ -685,21 +754,35 @@ protected:
             || event->type() == QEvent::WindowDeactivate)
         {
             intersectionHovered = false;
-            pointerHovered = false;
+            setPointerHovered(false);
             finish();
         }
         else if (event->type() == QEvent::Leave)
         {
-            pointerHovered = false;
+            setPointerHovered(false);
             setPreview({});
             updateHighlight();
         }
         else if (event->type() == QEvent::Enter)
         {
-            pointerHovered = true;
+            setPointerHovered(true);
             updateHighlight();
         }
         return QSplitterHandle::event(event);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if ((event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)
+            && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Shift && !pressed && !rebuilding)
+            hover(hoverGlobal, event->type() == QEvent::KeyPress);
+        return QSplitterHandle::eventFilter(watched, event);
+    }
+
+    void moveEvent(QMoveEvent* event) override
+    {
+        QSplitterHandle::moveEvent(event);
+        updateJunctions();
     }
 
 public:
@@ -722,6 +805,7 @@ public:
         connect(&highlightAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant& value) {
             highlightOpacity = value.toReal();
             update();
+            updateJunctions();
         });
     }
 };
