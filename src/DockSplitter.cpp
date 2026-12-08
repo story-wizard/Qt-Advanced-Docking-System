@@ -106,10 +106,14 @@ class DockSplitterHandle : public QSplitterHandle
     };
     QList<Target> targets;
     QList<QPointer<DockSplitterHandle>> previewTargets;
+    QList<QPointer<DockSplitterHandle>> joinable;
+    bool lineJoined = false;
+    QPoint dragGlobal;
     bool intersectionActive = false;
     bool intersectionHovered = false;
     bool pointerHovered = false;
     bool pressed = false;
+    bool watchingKeys = false;
     bool pendingSegment = false;
     bool rebuilding = false;
     QPoint pressGlobal;
@@ -330,12 +334,19 @@ class DockSplitterHandle : public QSplitterHandle
                 k->update();
     }
 
+    void watchKeys()
+    {
+        const bool watch = pointerHovered || pressed;
+        if (watch == watchingKeys) return;
+        watchingKeys = watch;
+        if (watch) qApp->installEventFilter(this);
+        else qApp->removeEventFilter(this);
+    }
+
     void setPointerHovered(bool hovered)
     {
-        if (hovered == pointerHovered) return;
         pointerHovered = hovered;
-        if (hovered) qApp->installEventFilter(this);
-        else qApp->removeEventFilter(this);
+        watchKeys();
     }
 
     void hover(const QPoint& global, bool shift)
@@ -490,6 +501,7 @@ class DockSplitterHandle : public QSplitterHandle
         const QPoint press = pressGlobal;
         rebuilding = true;
         pressed = false;
+        watchKeys();
         updateHighlight();
         QPointer<DockSplitterHandle> self(this);
         QTimer::singleShot(0, window(), [self, offset, t, press, current] {
@@ -512,12 +524,34 @@ class DockSplitterHandle : public QSplitterHandle
     void beginSegmentDrag(const QPoint& press, int offset, const QPoint& current)
     {
         pressGlobal = press;
+        dragGlobal = press;
         pressed = true;
+        watchKeys();
         hoverSpan = {};
         targets = {{this, across(orientation(), press) - offset}};
+        joinLater(lineHandles());
         updateHighlight();
         grabMouse();
         moveTargets(current, false, QGuiApplication::keyboardModifiers());
+    }
+
+    void joinLater(const QList<DockSplitterHandle*>& line)
+    {
+        joinable.clear();
+        lineJoined = false;
+        for (auto* h : line)
+            if (h != this) joinable.append(h);
+    }
+
+    void joinLine()
+    {
+        lineJoined = true;
+        QList<DockSplitterHandle*> line;
+        for (const auto& h : joinable)
+            if (h) line.append(h);
+        joinable.clear();
+        beginTargets(line);
+        for (auto* h : line) h->showHighlightNow();
     }
 
     void beginTargets(const QList<DockSplitterHandle*>& handles)
@@ -571,6 +605,8 @@ class DockSplitterHandle : public QSplitterHandle
 
     bool moveTargets(const QPoint& global, bool commit, Qt::KeyboardModifiers modifiers)
     {
+        dragGlobal = global;
+        if (!commit && (modifiers & Qt::ShiftModifier) && !lineJoined) joinLine();
         const auto activeTargets = targets;
         QPointer<DockSplitterHandle> guard(this);
         QList<DockSplitterHandle*> snapped;
@@ -621,7 +657,10 @@ class DockSplitterHandle : public QSplitterHandle
     void finish()
     {
         pressed = false;
+        watchKeys();
         pendingSegment = false;
+        joinable.clear();
+        lineJoined = false;
         clearTargets();
         setPreview({});
         updateHighlight();
@@ -658,6 +697,7 @@ protected:
         if (event->button() == Qt::LeftButton)
         {
             pressed = true;
+            watchKeys();
             updateHighlight();
             pressGlobal = internal::globalPositionOf(event);
             auto handles = nearby(pressGlobal);
@@ -670,6 +710,9 @@ protected:
                 event->accept();
                 return;
             }
+            dragGlobal = pressGlobal;
+            joinLater(handles.isEmpty() ? lineHandles() : QList<DockSplitterHandle*>());
+            lineJoined = !handles.isEmpty();
             if (handles.isEmpty()) handles = {this};
             beginTargets(handles);
             setCursor(crossing ? Qt::SizeAllCursor : splitCursor());
@@ -766,8 +809,17 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override
     {
         if ((event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)
-            && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Shift && !pressed && !rebuilding)
-            hover(hoverGlobal, event->type() == QEvent::KeyPress);
+            && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Shift && !rebuilding)
+        {
+            const bool shift = event->type() == QEvent::KeyPress;
+            if (!pressed) hover(hoverGlobal, shift);
+            else if (!targets.isEmpty())
+            {
+                auto modifiers = QGuiApplication::keyboardModifiers();
+                modifiers.setFlag(Qt::ShiftModifier, shift);
+                moveTargets(dragGlobal, false, modifiers);
+            }
+        }
         return QSplitterHandle::eventFilter(watched, event);
     }
 

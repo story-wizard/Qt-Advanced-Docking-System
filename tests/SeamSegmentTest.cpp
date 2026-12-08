@@ -794,9 +794,9 @@ private slots:
 
         press(first, center(first));
         key(&root, QEvent::KeyPress, Qt::Key_Shift);
-        QVERIFY(pixel(last, QPoint(0, 5)) != lit);
-        release(first, center(first));
+        QCOMPARE(pixel(last, QPoint(0, 5)), lit);
         key(&root, QEvent::KeyRelease, Qt::Key_Shift);
+        release(first, center(first));
 
         QEvent leave(QEvent::Leave);
         QApplication::sendEvent(first, &leave);
@@ -865,6 +865,137 @@ private slots:
         move(seam, crossing, Qt::NoButton);
         QTRY_COMPARE(pixel(top, QPoint(0, 5)), highlight(seam));
         QTRY_COMPARE(pixel(seam, QPoint(origin(top).x() - origin(seam).x(), 0)), highlight(seam));
+    }
+
+    void shiftKeyThenDragMovesTheLine_data()
+    {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<bool>("opaque");
+        QTest::newRow("wizard") << 2 << true;
+        QTest::newRow("rubber-band") << 2 << false;
+        QTest::newRow("default") << -1 << true;
+    }
+
+    void shiftKeyThenDragMovesTheLine()
+    {
+        QFETCH(int, width);
+        QFETCH(bool, opaque);
+        Grid g;
+        for (auto* s : {&g.root, static_cast<CDockSplitter*>(g.top), static_cast<CDockSplitter*>(g.bottom)})
+        {
+            if (width > 0) s->setHandleWidth(width);
+            s->setOpaqueResize(opaque);
+        }
+        QTest::qWait(10);
+        auto* top = g.top->handle(1);
+        auto* bottom = g.bottom->handle(1);
+        const int x = origin(top).x();
+        const QPoint start = center(top);
+        move(top, start, Qt::NoButton);
+        key(&g.root, QEvent::KeyPress, Qt::Key_Shift);
+        press(top, start, Qt::ShiftModifier);
+        move(top, start + QPoint(-30, 0), Qt::LeftButton, Qt::ShiftModifier);
+        release(top, start + QPoint(-30, 0), Qt::ShiftModifier);
+        key(&g.root, QEvent::KeyRelease, Qt::Key_Shift);
+        QCOMPARE(origin(top).x(), x - 30);
+        QCOMPARE(origin(bottom).x(), x - 30);
+    }
+
+    void shiftDuringDragJoinsTheAlignedLine()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{320, 320}, {320, 320}, {200, 440}});
+        auto* first = rowAt(root, 0)->handle(1);
+        auto* second = rowAt(root, 1)->handle(1);
+        auto* third = rowAt(root, 2)->handle(1);
+        const int x = origin(first).x();
+        const int other = origin(third).x();
+        const QPoint start = center(first);
+        press(first, start);
+        move(first, start + QPoint(-20, 0), Qt::LeftButton);
+        QCOMPARE(origin(first).x(), x - 20);
+        QCOMPARE(origin(second).x(), x);
+        move(first, start + QPoint(-40, 0), Qt::LeftButton, Qt::ShiftModifier);
+        QCOMPARE(origin(first).x(), x - 40);
+        QCOMPARE(origin(second).x(), x - 40);
+        move(first, start + QPoint(-50, 0), Qt::LeftButton);
+        release(first, start + QPoint(-50, 0), Qt::ShiftModifier);
+        QCOMPARE(origin(second).x(), x - 50);
+        QCOMPARE(origin(third).x(), other);
+    }
+
+    void shiftKeyDuringDragJoinsAtOnce()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{320, 320}, {320, 320}});
+        auto* first = rowAt(root, 0)->handle(1);
+        auto* second = rowAt(root, 1)->handle(1);
+        const int x = origin(first).x();
+        const QPoint start = center(first);
+        press(first, start);
+        move(first, start + QPoint(-20, 0), Qt::LeftButton);
+        key(&root, QEvent::KeyPress, Qt::Key_Shift);
+        QCOMPARE(origin(second).x(), x - 20);
+        key(&root, QEvent::KeyRelease, Qt::Key_Shift);
+        release(first, start + QPoint(-20, 0));
+        QCOMPARE(origin(second).x(), x - 20);
+    }
+
+    void shiftDuringSegmentDragJoinsTheOtherSegment()
+    {
+        Grid g;
+        const int seamY = origin(g.seam()).y();
+        const QPoint start = g.leftHalf();
+        auto* left = dragSegment(g.seam(), start, QPoint(0, 20));
+        QVERIFY(left);
+        QCOMPARE(origin(g.bottom->handle(1)).y(), seamY);
+        move(left, start + QPoint(0, 30), Qt::LeftButton, Qt::ShiftModifier);
+        release(left, start + QPoint(0, 30), Qt::ShiftModifier);
+        QCOMPARE(origin(left).y(), seamY + 30);
+        QCOMPARE(origin(g.bottom->handle(1)).y(), seamY + 30);
+    }
+
+    void shiftBeforeSegmentThresholdIsIgnored()
+    {
+        Grid g;
+        auto* seam = g.seam();
+        const QPoint start = g.leftHalf();
+        move(seam, start, Qt::NoButton);
+        press(seam, start);
+        key(&g.root, QEvent::KeyPress, Qt::Key_Shift);
+        key(&g.root, QEvent::KeyRelease, Qt::Key_Shift);
+        release(seam, start);
+        QCOMPARE(g.root.orientation(), Qt::Vertical);
+    }
+
+    void shiftAtReleaseDoesNotJoin()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{320, 320}, {320, 320}});
+        auto* first = rowAt(root, 0)->handle(1);
+        auto* second = rowAt(root, 1)->handle(1);
+        const int x = origin(first).x();
+        const QPoint start = center(first);
+        press(first, start);
+        move(first, start + QPoint(-20, 0), Qt::LeftButton);
+        release(first, start + QPoint(-20, 0), Qt::ShiftModifier);
+        QCOMPARE(origin(second).x(), x);
+    }
+
+    void deletedLineMemberIsNotJoined()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{320, 320}, {320, 320}, {320, 320}});
+        auto* first = rowAt(root, 0)->handle(1);
+        auto* second = rowAt(root, 1)->handle(1);
+        const int x = origin(first).x();
+        const QPoint start = center(first);
+        press(first, start);
+        move(first, start + QPoint(-20, 0), Qt::LeftButton);
+        delete rowAt(root, 2);
+        move(first, start + QPoint(-30, 0), Qt::LeftButton, Qt::ShiftModifier);
+        release(first, start + QPoint(-30, 0), Qt::ShiftModifier);
+        QCOMPARE(origin(second).x(), x - 30);
     }
 };
 
