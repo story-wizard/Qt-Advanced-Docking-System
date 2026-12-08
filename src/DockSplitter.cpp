@@ -30,6 +30,7 @@
 #include "DockSplitter.h"
 
 #include <QApplication>
+#include <functional>
 #include <QDebug>
 #include <QChildEvent>
 #include <QCursor>
@@ -42,6 +43,7 @@
 #include <QTimer>
 #include <QSplitterHandle>
 #include "DockAreaWidget.h"
+#include "DockWidget.h"
 #include "DockManager.h"
 
 namespace ads
@@ -73,6 +75,50 @@ int handleIndex(const QSplitter* s, const QSplitterHandle* h)
     for (int i = 1; i < s->count(); ++i)
         if (s->handle(i) == h) return i;
     return -1;
+}
+
+QSplitter* effectiveSplitter(QWidget* w)
+{
+    auto* s = qobject_cast<CDockSplitter*>(w);
+    while (s)
+    {
+        QWidget* only = nullptr;
+        int visible = 0;
+        for (int i = 0; i < s->count(); ++i)
+            if (!s->widget(i)->isHidden())
+            {
+                ++visible;
+                only = s->widget(i);
+            }
+        if (visible != 1) return s;
+        auto* next = qobject_cast<CDockSplitter*>(only);
+        if (!next) return s;
+        s = next;
+    }
+    return nullptr;
+}
+
+void dumpTree(QWidget* w, int depth)
+{
+    const QRect g(w->mapToGlobal(QPoint()), w->size());
+    QString line = QString(depth * 2, QLatin1Char(' ')) + QString::fromLatin1(w->metaObject()->className())
+        + QStringLiteral(" vis=%1 hid=%2 g=%3,%4 %5x%6").arg(w->isVisible()).arg(w->isHidden())
+            .arg(g.x()).arg(g.y()).arg(g.width()).arg(g.height());
+    auto* s = qobject_cast<QSplitter*>(w);
+    if (s)
+    {
+        line += QStringLiteral(" %1").arg(s->orientation() == Qt::Horizontal ? "H" : "V");
+        for (int i = 1; i < s->count(); ++i)
+        {
+            const QPoint hp = s->handle(i)->mapToGlobal(QPoint());
+            line += QStringLiteral(" h%1:%2,%3%4").arg(i).arg(hp.x()).arg(hp.y()).arg(s->handle(i)->isVisible() ? "" : "(hidden)");
+        }
+    }
+    if (auto* area = qobject_cast<CDockAreaWidget*>(w))
+        if (auto* dw = area->currentDockWidget()) line += QStringLiteral(" [%1]").arg(dw->windowTitle());
+    qInfo().noquote() << "SEAMTREE" << line;
+    if (s)
+        for (int i = 0; i < s->count(); ++i) dumpTree(s->widget(i), depth + 1);
 }
 }
 
@@ -235,8 +281,8 @@ class DockSplitterHandle : public QSplitterHandle
         auto* s = splitter();
         const int j = handleIndex(s, this);
         if (j < 1 || s->widget(j - 1)->isHidden()) return {};
-        auto* a = qobject_cast<CDockSplitter*>(s->widget(j - 1));
-        auto* b = qobject_cast<CDockSplitter*>(s->widget(j));
+        auto* a = effectiveSplitter(s->widget(j - 1));
+        auto* b = effectiveSplitter(s->widget(j));
         if (!a || !b || a->orientation() == s->orientation() || b->orientation() == s->orientation())
             return {};
         QList<Crossing> result;
@@ -274,8 +320,10 @@ class DockSplitterHandle : public QSplitterHandle
 
     static DockSplitterHandle* splitAt(QSplitter* s, int j, const Crossing& c, int t)
     {
-        auto* a = static_cast<QSplitter*>(s->widget(j - 1));
-        auto* b = static_cast<QSplitter*>(s->widget(j));
+        QWidget* aOuter = s->widget(j - 1);
+        QWidget* bOuter = s->widget(j);
+        auto* a = effectiveSplitter(aOuter);
+        auto* b = effectiveSplitter(bOuter);
         const Qt::Orientation o = s->orientation();
         const Qt::Orientation p = a->orientation();
         const int hw = s->handleWidth();
@@ -327,7 +375,7 @@ class DockSplitterHandle : public QSplitterHandle
         right->addWidget(parts[3]);
         created << left << right;
         const QList<int> pSizes{extent(aL), extent(aR)};
-        if (s->count() == 2)
+        if (aOuter == a && bOuter == b && s->count() == 2)
         {
             delete a;
             delete b;
@@ -338,16 +386,25 @@ class DockSplitterHandle : public QSplitterHandle
         }
         else
         {
+            QHash<QWidget*, int> before;
+            for (int i = 0; i < s->count(); ++i) before.insert(s->widget(i), sSizes[i]);
             auto* host = makeDockSplitter(p);
             host->addWidget(left);
             host->addWidget(right);
             created.append(host);
-            QList<int> next = sSizes;
-            next[j - 1] = sSizes[j - 1] + hw + sSizes[j];
-            next.removeAt(j);
+            const bool keepA = aOuter != a, keepB = bOuter != b;
             delete a;
             delete b;
-            s->insertWidget(j - 1, host);
+            if (keepA) aOuter->hide();
+            else aOuter = nullptr;
+            if (keepB) bOuter->hide();
+            else bOuter = nullptr;
+            const int at = aOuter ? s->indexOf(aOuter) + 1 : (bOuter ? s->indexOf(bOuter) : j - 1);
+            s->insertWidget(at, host);
+            before.insert(host, sSizes[j - 1] + hw + sSizes[j]);
+            QList<int> next;
+            for (int i = 0; i < s->count(); ++i)
+                next.append(s->widget(i)->isHidden() && s->widget(i) != host ? 0 : before.value(s->widget(i)));
             s->setSizes(next);
             host->setSizes(pSizes);
         }
@@ -486,6 +543,29 @@ protected:
                 event->accept();
                 return;
             }
+            {
+                auto* s = splitter();
+                const int j = handleIndex(s, this);
+                auto describe = [](QWidget* w) {
+                    QString d = QString::fromLatin1(w ? w->metaObject()->className() : "null");
+                    if (auto* x = qobject_cast<QSplitter*>(w))
+                    {
+                        d += QStringLiteral(" %1 n=%2 [").arg(x->orientation() == Qt::Horizontal ? "H" : "V").arg(x->count());
+                        for (int i = 1; i < x->count(); ++i)
+                            d += QStringLiteral(" h%1:%2%3").arg(i).arg(centerAcross(x->handle(i))).arg(x->handle(i)->isVisible() ? "" : "(hidden)");
+                        d += QStringLiteral(" ]");
+                    }
+                    return d;
+                };
+                qInfo().noquote() << "SEAMPROTO press" << (orientation() == Qt::Horizontal ? "H" : "V")
+                    << "j=" << j << "count=" << s->count() << "parent=" << describe(s->parentWidget())
+                    << "| A=" << (j > 0 ? describe(s->widget(j - 1)) : QString())
+                    << "| B=" << (j >= 0 ? describe(s->widget(j)) : QString())
+                    << "| crossings=" << crossings().size();
+                QWidget* root = s;
+                while (qobject_cast<CDockSplitter*>(root->parentWidget())) root = root->parentWidget();
+                dumpTree(root, 0);
+            }
             if (!crossings().isEmpty())
             {
                 pendingSegment = true;
@@ -584,6 +664,36 @@ public:
     DockSplitterHandle(Qt::Orientation orientation, QSplitter* parent)
         : QSplitterHandle(orientation, parent)
     {
+        static bool dumpScheduled = false;
+        if (!dumpScheduled)
+        {
+            dumpScheduled = true;
+            for (int delay : {20000, -1})
+                QTimer::singleShot(delay < 0 ? 0 : delay, qApp, [delay] {
+                    if (delay < 0) return;
+                    std::function<void(QWidget*, int)> dump = [&](QWidget* w, int depth) {
+                        const QRect g(w->mapToGlobal(QPoint()), w->size());
+                        QString line = QString(depth * 2, QLatin1Char(' ')) + QString::fromLatin1(w->metaObject()->className())
+                            + QStringLiteral(" '%1' vis=%2 hid=%3 g=%4,%5 %6x%7").arg(w->objectName()).arg(w->isVisible()).arg(w->isHidden())
+                                .arg(g.x()).arg(g.y()).arg(g.width()).arg(g.height());
+                        auto* s = qobject_cast<QSplitter*>(w);
+                        if (s)
+                        {
+                            line += QStringLiteral(" %1 sizes=").arg(s->orientation() == Qt::Horizontal ? "H" : "V");
+                            for (int v : s->sizes()) line += QString::number(v) + QLatin1Char(',');
+                            for (int i = 1; i < s->count(); ++i)
+                                line += QStringLiteral(" h%1:%2,%3%4").arg(i).arg(s->handle(i)->mapToGlobal(QPoint()).x()).arg(s->handle(i)->mapToGlobal(QPoint()).y()).arg(s->handle(i)->isVisible() ? "" : "(hidden)");
+                        }
+                        qInfo().noquote() << "SEAMTREE" << line;
+                        if (s)
+                            for (int i = 0; i < s->count(); ++i) dump(s->widget(i), depth + 1);
+                    };
+                    for (QWidget* top : QApplication::topLevelWidgets())
+                        for (auto* s : top->findChildren<CDockSplitter*>())
+                            if (!qobject_cast<CDockSplitter*>(s->parentWidget()))
+                                dump(s, 0);
+                });
+        }
         setMouseTracking(true);
         setProperty("ads-splitter-highlight-managed", true);
         highlightDelay.setSingleShot(true);
