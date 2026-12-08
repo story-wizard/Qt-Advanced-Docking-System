@@ -919,8 +919,13 @@ private slots:
         QCOMPARE(origin(first).x(), x - 40);
         QCOMPARE(origin(second).x(), x - 40);
         move(first, start + QPoint(-50, 0), Qt::LeftButton);
-        release(first, start + QPoint(-50, 0), Qt::ShiftModifier);
-        QCOMPARE(origin(second).x(), x - 50);
+        QCOMPARE(origin(first).x(), x - 50);
+        QCOMPARE(origin(second).x(), x);
+        move(first, start + QPoint(-60, 0), Qt::LeftButton, Qt::ShiftModifier);
+        QCOMPARE(origin(second).x(), x - 60);
+        release(first, start + QPoint(-60, 0), Qt::ShiftModifier);
+        QCOMPARE(origin(first).x(), x - 60);
+        QCOMPARE(origin(second).x(), x - 60);
         QCOMPARE(origin(third).x(), other);
     }
 
@@ -937,8 +942,10 @@ private slots:
         key(&root, QEvent::KeyPress, Qt::Key_Shift);
         QCOMPARE(origin(second).x(), x - 20);
         key(&root, QEvent::KeyRelease, Qt::Key_Shift);
+        QCOMPARE(origin(second).x(), x);
         release(first, start + QPoint(-20, 0));
-        QCOMPARE(origin(second).x(), x - 20);
+        QCOMPARE(origin(first).x(), x - 20);
+        QCOMPARE(origin(second).x(), x);
     }
 
     void shiftDuringSegmentDragJoinsTheOtherSegment()
@@ -996,6 +1003,53 @@ private slots:
         move(first, start + QPoint(-30, 0), Qt::LeftButton, Qt::ShiftModifier);
         release(first, start + QPoint(-30, 0), Qt::ShiftModifier);
         QCOMPARE(origin(second).x(), x - 30);
+    }
+
+    void shiftReleaseDropsTheLineFromARubberBand()
+    {
+        CDockSplitter root(Qt::Vertical);
+        showRows(root, {{320, 320}, {320, 320}});
+        for (int i = 0; i < 2; ++i) rowAt(root, i)->setOpaqueResize(false);
+        auto* first = rowAt(root, 0)->handle(1);
+        auto* second = rowAt(root, 1)->handle(1);
+        const int x = origin(first).x();
+        const QPoint start = center(first);
+        press(first, start, Qt::ShiftModifier);
+        move(first, start + QPoint(-30, 0), Qt::LeftButton, Qt::ShiftModifier);
+        move(first, start + QPoint(-30, 0), Qt::LeftButton);
+        release(first, start + QPoint(-30, 0));
+        QCOMPARE(origin(first).x(), x - 30);
+        QCOMPARE(origin(second).x(), x);
+    }
+
+    void deletionDuringRevertIsSurvived_data()
+    {
+        QTest::addColumn<bool>("byKey");
+        QTest::newRow("key") << true;
+        QTest::newRow("move") << false;
+    }
+
+    void deletionDuringRevertIsSurvived()
+    {
+        QFETCH(bool, byKey);
+        QWidget window;
+        auto* layout = new QVBoxLayout(&window);
+        auto* top = split(Qt::Horizontal, {panel(), panel()});
+        auto* bottom = split(Qt::Horizontal, {panel(), panel()});
+        QPointer<CDockSplitter> root = split(Qt::Vertical, {top, bottom});
+        layout->addWidget(root);
+        window.resize(640, 480);
+        window.show();
+        QTest::qWait(10);
+        auto* handle = top->handle(1);
+        const QPoint start = center(handle);
+        press(handle, start, Qt::ShiftModifier);
+        move(handle, start + QPoint(-20, 0), Qt::LeftButton, Qt::ShiftModifier);
+        connect(bottom, &QSplitter::splitterMoved, this, [&root] { delete root.data(); });
+        if (byKey) key(&window, QEvent::KeyRelease, Qt::Key_Shift);
+        else move(handle, start + QPoint(-25, 0), Qt::LeftButton);
+        QVERIFY(!root);
+        QCOMPARE(QWidget::mouseGrabber(), nullptr);
     }
 };
 

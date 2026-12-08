@@ -106,7 +106,7 @@ class DockSplitterHandle : public QSplitterHandle
     };
     QList<Target> targets;
     QList<QPointer<DockSplitterHandle>> previewTargets;
-    QList<QPointer<DockSplitterHandle>> joinable;
+    QList<QPointer<DockSplitterHandle>> line;
     bool lineJoined = false;
     QPoint dragGlobal;
     bool intersectionActive = false;
@@ -529,29 +529,49 @@ class DockSplitterHandle : public QSplitterHandle
         watchKeys();
         hoverSpan = {};
         targets = {{this, across(orientation(), press) - offset}};
-        joinLater(lineHandles());
+        setLine(lineHandles());
         updateHighlight();
         grabMouse();
         moveTargets(current, false, QGuiApplication::keyboardModifiers());
     }
 
-    void joinLater(const QList<DockSplitterHandle*>& line)
+    void setLine(const QList<DockSplitterHandle*>& handles)
     {
-        joinable.clear();
+        line.clear();
         lineJoined = false;
-        for (auto* h : line)
-            if (h != this) joinable.append(h);
+        for (auto* h : handles)
+            if (h != this) line.append(h);
     }
 
-    void joinLine()
+    bool syncLine(bool shift)
     {
-        lineJoined = true;
-        QList<DockSplitterHandle*> line;
-        for (const auto& h : joinable)
-            if (h) line.append(h);
-        joinable.clear();
-        beginTargets(line);
-        for (auto* h : line) h->showHighlightNow();
+        if (shift == lineJoined) return true;
+        lineJoined = shift;
+        QPointer<DockSplitterHandle> guard(this);
+        for (const auto& h : line)
+        {
+            if (!h) continue;
+            if (shift)
+            {
+                beginTargets({h});
+                h->showHighlightNow();
+                continue;
+            }
+            QList<Target> kept;
+            int start = 0;
+            for (const auto& target : targets)
+            {
+                if (target.handle == h) start = target.start;
+                else kept.append(target);
+            }
+            targets = kept;
+            static_cast<CDockSplitter*>(h->splitter())->setRubberBand(-1);
+            h->intersectionActive = false;
+            h->updateHighlight();
+            if (h->opaqueResize()) h->moveToGlobal(start);
+            if (!guard) return false;
+        }
+        return true;
     }
 
     void beginTargets(const QList<DockSplitterHandle*>& handles)
@@ -606,7 +626,7 @@ class DockSplitterHandle : public QSplitterHandle
     bool moveTargets(const QPoint& global, bool commit, Qt::KeyboardModifiers modifiers)
     {
         dragGlobal = global;
-        if (!commit && (modifiers & Qt::ShiftModifier) && !lineJoined) joinLine();
+        if (!commit && !syncLine(modifiers & Qt::ShiftModifier)) return false;
         const auto activeTargets = targets;
         QPointer<DockSplitterHandle> guard(this);
         QList<DockSplitterHandle*> snapped;
@@ -659,7 +679,7 @@ class DockSplitterHandle : public QSplitterHandle
         pressed = false;
         watchKeys();
         pendingSegment = false;
-        joinable.clear();
+        line.clear();
         lineJoined = false;
         clearTargets();
         setPreview({});
@@ -703,18 +723,17 @@ protected:
             auto handles = nearby(pressGlobal);
             const bool crossing = !handles.isEmpty();
             setPreview({});
-            if (!crossing && (event->modifiers() & Qt::ShiftModifier)) handles = lineHandles();
-            if (handles.isEmpty() && !crossings().isEmpty())
+            const bool shift = event->modifiers() & Qt::ShiftModifier;
+            if (!crossing && !shift && !crossings().isEmpty())
             {
                 pendingSegment = true;
                 event->accept();
                 return;
             }
             dragGlobal = pressGlobal;
-            joinLater(handles.isEmpty() ? lineHandles() : QList<DockSplitterHandle*>());
-            lineJoined = !handles.isEmpty();
-            if (handles.isEmpty()) handles = {this};
-            beginTargets(handles);
+            setLine(crossing ? QList<DockSplitterHandle*>() : lineHandles());
+            beginTargets(crossing ? handles : QList<DockSplitterHandle*>{this});
+            syncLine(shift);
             setCursor(crossing ? Qt::SizeAllCursor : splitCursor());
             grabMouse();
             event->accept();
