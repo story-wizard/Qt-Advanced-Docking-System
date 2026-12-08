@@ -53,6 +53,7 @@ namespace
 {
 // PROTOTYPE (seam segments): throwaway, see branch prototype/seam-segments.
 constexpr int kAlignTolerance = 2;
+constexpr int kSnapDistance = 10;
 
 int across(Qt::Orientation o, const QPoint& p) { return o == Qt::Horizontal ? p.x() : p.y(); }
 int along(Qt::Orientation o, const QPoint& p) { return o == Qt::Horizontal ? p.y() : p.x(); }
@@ -277,6 +278,20 @@ class DockSplitterHandle : public QSplitterHandle
         return result;
     }
 
+    QList<DockSplitterHandle*> collinearNeighbors() const
+    {
+        QList<DockSplitterHandle*> result;
+        const auto [lo, hi] = alongExtent();
+        const int gap = splitter()->handleWidth() + 2;
+        for (auto* h : allHandles())
+        {
+            if (h == this || h->orientation() != orientation()) continue;
+            const auto [clo, chi] = h->alongExtent();
+            if (qAbs(clo - hi) <= gap || qAbs(chi - lo) <= gap) result.append(h);
+        }
+        return result;
+    }
+
     QList<Crossing> crossings() const
     {
         auto* s = splitter();
@@ -462,16 +477,47 @@ class DockSplitterHandle : public QSplitterHandle
     {
         const auto activeTargets = targets;
         QPointer<DockSplitterHandle> guard(this);
+        const bool snap = !(QGuiApplication::keyboardModifiers() & Qt::ControlModifier);
+        QList<DockSplitterHandle*> snapped;
         for (const Qt::Orientation o : {Qt::Horizontal, Qt::Vertical})
         {
-            const int want = across(o, global) - across(o, pressGlobal);
-            int allowed = want;
+            int want = across(o, global) - across(o, pressGlobal);
             QList<Target> group;
+            QList<DockSplitterHandle*> moving;
             for (const auto& target : activeTargets)
             {
                 auto* h = target.handle.data();
                 if (!h || !h->isVisible() || h->orientation() != o) continue;
                 group.append(target);
+                moving.append(h);
+            }
+            if (snap)
+            {
+                int best = kSnapDistance + 1;
+                DockSplitterHandle* partner = nullptr;
+                int snappedWant = want;
+                for (const auto& target : group)
+                    for (auto* q : target.handle->collinearNeighbors())
+                    {
+                        if (moving.contains(q)) continue;
+                        const int d = across(o, q->mapToGlobal(QPoint())) - (target.start + want);
+                        if (qAbs(d) < best)
+                        {
+                            best = qAbs(d);
+                            partner = q;
+                            snappedWant = want + d;
+                        }
+                    }
+                if (partner)
+                {
+                    want = snappedWant;
+                    snapped.append(partner);
+                }
+            }
+            int allowed = want;
+            for (const auto& target : group)
+            {
+                auto* h = target.handle.data();
                 const int pos = across(o, h->splitter()->mapFromGlobal(acrossPoint(o, target.start + want)));
                 const int legal = h->closestLegalPosition(pos) - pos + want;
                 allowed = want > 0 ? qMin(allowed, legal) : qMax(allowed, legal);
@@ -487,6 +533,7 @@ class DockSplitterHandle : public QSplitterHandle
                 if (targets.isEmpty()) return true;
             }
         }
+        setPreview(snapped);
         return true;
     }
 
@@ -495,6 +542,7 @@ class DockSplitterHandle : public QSplitterHandle
         pressed = false;
         pendingSegment = false;
         clearTargets();
+        setPreview({});
         updateHighlight();
         if (mouseGrabber() == this) releaseMouse();
         setCursor(orientation() == Qt::Horizontal ? Qt::SplitHCursor : Qt::SplitVCursor);
@@ -563,6 +611,10 @@ protected:
                 event->accept();
                 return;
             }
+            beginTargets({this});
+            grabMouse();
+            event->accept();
+            return;
         }
         QSplitterHandle::mousePressEvent(event);
     }
