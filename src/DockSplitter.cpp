@@ -89,6 +89,42 @@ CDockSplitter* effectiveSplitter(QWidget* w)
     }
     return nullptr;
 }
+
+CDockSplitter* sideSplitter(Qt::Orientation o, QWidget* w, bool leading)
+{
+    for (;;)
+    {
+        auto* x = effectiveSplitter(w);
+        if (!x || x->orientation() != o) return x;
+        if (x != w) return nullptr;
+        w = x->widget(leading ? x->count() - 1 : 0);
+        if (!w || w->isHidden()) return nullptr;
+    }
+}
+
+bool hoistable(QSplitter* s, QWidget* w)
+{
+    auto* x = static_cast<CDockSplitter*>(w);
+    return x->orientation() == s->orientation() && effectiveSplitter(x) == x;
+}
+
+void hoist(QSplitter* s, int index)
+{
+    auto* inner = static_cast<QSplitter*>(s->widget(index));
+    QList<int> sizes = s->sizes();
+    const QList<int> innerSizes = inner->sizes();
+    sizes.removeAt(index);
+    for (int i = 0; i < innerSizes.size(); ++i)
+    {
+        QWidget* w = inner->widget(0);
+        const bool wasHidden = w->isHidden();
+        sizes.insert(index + i, innerSizes[i]);
+        s->insertWidget(index + i, w);
+        w->setHidden(wasHidden);
+    }
+    delete inner;
+    s->setSizes(sizes);
+}
 }
 
 class DockSplitterHandle : public QSplitterHandle
@@ -368,10 +404,9 @@ class DockSplitterHandle : public QSplitterHandle
         auto* s = splitter();
         const int j = s->indexOf(const_cast<DockSplitterHandle*>(this));
         if (s->widget(j - 1)->isHidden()) return {};
-        auto* a = effectiveSplitter(s->widget(j - 1));
-        auto* b = effectiveSplitter(s->widget(j));
-        if (!a || !b || a->orientation() == s->orientation() || b->orientation() == s->orientation())
-            return {};
+        auto* a = sideSplitter(s->orientation(), s->widget(j - 1), true);
+        auto* b = sideSplitter(s->orientation(), s->widget(j), false);
+        if (!a || !b) return {};
         QList<Crossing> result;
         for (int k = 1; k < a->count(); ++k)
         {
@@ -404,6 +439,24 @@ class DockSplitterHandle : public QSplitterHandle
         return orientation() == Qt::Horizontal
             ? QRect(0, lo - origin.y(), width(), hi - lo + 1)
             : QRect(lo - origin.x(), 0, hi - lo + 1, height());
+    }
+
+    static DockSplitterHandle* hoistSides(DockSplitterHandle* h)
+    {
+        auto* s = h->splitter();
+        int j = s->indexOf(h);
+        for (;;)
+        {
+            if (hoistable(s, s->widget(j)))
+            {
+                hoist(s, j);
+                continue;
+            }
+            if (!hoistable(s, s->widget(j - 1))) return static_cast<DockSplitterHandle*>(s->handle(j));
+            const int n = static_cast<QSplitter*>(s->widget(j - 1))->count();
+            hoist(s, j - 1);
+            j += n - 1;
+        }
     }
 
     static DockSplitterHandle* splitAt(QSplitter* s, int j, const Crossing& c, int t)
@@ -464,6 +517,7 @@ class DockSplitterHandle : public QSplitterHandle
         a->addWidget(movedBL);
         b->insertWidget(0, movedAR);
         QSplitter* host = s;
+        QList<int> next;
         if (s->count() == 2)
         {
             s->setOrientation(p);
@@ -474,20 +528,19 @@ class DockSplitterHandle : public QSplitterHandle
             for (int i = 0; i < s->count(); ++i) before.insert(s->widget(i), sSizes[i]);
             auto* inserted = makeDockSplitter(p);
             created.append(inserted);
+            s->insertWidget(j - 1, inserted);
             inserted->addWidget(aOuter);
             inserted->addWidget(bOuter);
-            s->insertWidget(j - 1, inserted);
             before.insert(inserted, sSizes[j - 1] + hw + sSizes[j]);
-            QList<int> next;
             for (int i = 0; i < s->count(); ++i) next.append(before.value(s->widget(i)));
-            s->setSizes(next);
             host = inserted;
         }
+        for (int i = created.size() - 1; i >= 0; --i) created[i]->show();
+        for (auto it = hidden.cbegin(); it != hidden.cend(); ++it) it.key()->setVisible(!it.value());
+        if (!next.isEmpty()) s->setSizes(next);
         host->setSizes(pSizes);
         a->setSizes({sSizes[j - 1], sSizes[j]});
         b->setSizes({sSizes[j - 1], sSizes[j]});
-        for (int i = created.size() - 1; i >= 0; --i) created[i]->show();
-        for (auto it = hidden.cbegin(); it != hidden.cend(); ++it) it.key()->setVisible(!it.value());
         static_cast<DockSplitterHandle*>(host->handle(1))->moveToGlobal(crossAt);
         static_cast<DockSplitterHandle*>(a->handle(1))->moveToGlobal(seamAt);
         static_cast<DockSplitterHandle*>(b->handle(1))->moveToGlobal(seamAt);
@@ -513,6 +566,7 @@ class DockSplitterHandle : public QSplitterHandle
             auto cs = cur->crossings();
             for (int remaining = cs.size(); remaining > 0 && !cs.isEmpty(); --remaining)
             {
+                cur = hoistSides(cur);
                 cur = splitAt(cur->splitter(), cur->splitter()->indexOf(cur), cs.first(), t);
                 cs = cur->crossings();
             }

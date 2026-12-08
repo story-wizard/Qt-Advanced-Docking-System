@@ -425,6 +425,9 @@ private slots:
         QTest::newRow("hidden-partner-handle") << 4;
         QTest::newRow("misaligned") << 5;
         QTest::newRow("perpendicular-only-above") << 6;
+        QTest::newRow("same-direction-through-wrapper") << 7;
+        QTest::newRow("same-direction-hidden-edge") << 8;
+        QTest::newRow("same-direction-empty") << 9;
     }
 
     void seamsWithoutCrossingsDragWhole()
@@ -460,6 +463,24 @@ private slots:
             bottom->widget(1)->hide();
             break;
         }
+        case 7:
+        {
+            auto* closed = panel();
+            auto* inner = split(Qt::Vertical, {split(Qt::Horizontal, {panel(), panel()}), panel()});
+            root.addWidget(split(Qt::Horizontal, {inner, closed}));
+            closed->hide();
+            break;
+        }
+        case 8:
+        {
+            auto* closed = panel();
+            root.addWidget(split(Qt::Vertical, {split(Qt::Horizontal, {panel(), panel()}), panel(), closed}));
+            closed->hide();
+            break;
+        }
+        case 9:
+            root.addWidget(new CDockSplitter(Qt::Vertical));
+            break;
         case 6:
             root.addWidget(split(Qt::Horizontal, {panel(), panel()}));
             delete bottom;
@@ -486,7 +507,7 @@ private slots:
         QCoreApplication::processEvents();
         release(seam, start + QPoint(0, 20));
         QCOMPARE(root.orientation(), Qt::Vertical);
-        QCOMPARE(origin(seam).y(), y + 20);
+        if (shape != 9) QCOMPARE(origin(seam).y(), y + 20);
     }
 
     void rebuildIsSkippedWhenTheHandleIsGone()
@@ -1050,6 +1071,100 @@ private slots:
         else move(handle, start + QPoint(-25, 0), Qt::LeftButton);
         QVERIFY(!root);
         QCOMPARE(QWidget::mouseGrabber(), nullptr);
+    }
+
+    void sameDirectionNeighbourIsHoisted_data()
+    {
+        QTest::addColumn<bool>("columnFirst");
+        QTest::addColumn<int>("depth");
+        QTest::newRow("right-side") << true << 1;
+        QTest::newRow("left-side") << false << 1;
+        QTest::newRow("right-side-nested") << true << 2;
+        QTest::newRow("left-side-nested") << false << 2;
+    }
+
+    void sameDirectionNeighbourIsHoisted()
+    {
+        QFETCH(bool, columnFirst);
+        QFETCH(int, depth);
+        CDockSplitter root(Qt::Horizontal);
+        auto *tl = panel(), *bl = panel(), *tr = panel(), *br = panel();
+        QList<QWidget*> extras;
+        QWidget* side = split(Qt::Vertical, {columnFirst ? tr : tl, columnFirst ? br : bl});
+        for (int i = 0; i < depth; ++i)
+        {
+            auto* extra = panel();
+            extra->setMaximumWidth(120);
+            extras.append(extra);
+            side = columnFirst ? split(Qt::Horizontal, {side, extra}) : split(Qt::Horizontal, {extra, side});
+        }
+        auto* plain = split(Qt::Vertical, {columnFirst ? tl : tr, columnFirst ? bl : br});
+        root.addWidget(columnFirst ? static_cast<QWidget*>(plain) : side);
+        root.addWidget(columnFirst ? side : static_cast<QWidget*>(plain));
+        root.resize(1000, 480);
+        root.show();
+        QTest::qWait(10);
+        QCOMPARE(origin(tl).y() + tl->height(), origin(tr).y() + tr->height());
+        auto* seam = root.handle(1);
+        const int seamX = origin(seam).x();
+        const int tlWidth = tl->width(), blWidth = bl->width(), trWidth = tr->width(), brWidth = br->width();
+        QList<int> extraWidths;
+        for (auto* e : extras) extraWidths.append(e->width());
+        const QPoint start(center(seam).x(), origin(seam).y() + 40);
+        auto* upper = dragSegment(seam, start, QPoint(30, 0));
+        QVERIFY(upper);
+        release(upper, start + QPoint(30, 0));
+        QCOMPARE(tl->width(), tlWidth + 30);
+        QCOMPARE(tr->width(), trWidth - 30);
+        QCOMPARE(bl->width(), blWidth);
+        QCOMPARE(br->width(), brWidth);
+        QCOMPARE(origin(bl).x() + bl->width() + root.handleWidth(), seamX + root.handleWidth());
+        for (int i = 0; i < extras.size(); ++i) QCOMPARE(extras[i]->width(), extraWidths[i]);
+    }
+
+    void hoistKeepsClosedPanelsClosed()
+    {
+        CDockSplitter root(Qt::Horizontal);
+        auto *tl = panel(), *bl = panel(), *tr = panel(), *br = panel(), *extra = panel(), *closed = panel();
+        extra->setMaximumWidth(120);
+        auto* side = split(Qt::Horizontal, {split(Qt::Vertical, {tr, br}), extra, closed});
+        closed->hide();
+        root.addWidget(split(Qt::Vertical, {tl, bl}));
+        root.addWidget(side);
+        root.resize(1000, 480);
+        root.show();
+        QTest::qWait(10);
+        auto* seam = root.handle(1);
+        const QPoint start(center(seam).x(), origin(seam).y() + 40);
+        auto* upper = dragSegment(seam, start, QPoint(30, 0));
+        QVERIFY(upper);
+        release(upper, start + QPoint(30, 0));
+        QVERIFY(closed->isHidden());
+        QVERIFY(extra->isVisible());
+        QCOMPARE(closed->parentWidget(), &root);
+    }
+
+    void sameDirectionWrapperIsLookedThrough()
+    {
+        CDockSplitter root(Qt::Horizontal);
+        auto *tl = panel(), *bl = panel(), *tr = panel(), *br = panel(), *closed = panel();
+        auto* wrapper = split(Qt::Horizontal, {split(Qt::Vertical, {tl, bl}), closed});
+        closed->hide();
+        root.addWidget(wrapper);
+        root.addWidget(split(Qt::Vertical, {tr, br}));
+        root.resize(1000, 480);
+        root.show();
+        QTest::qWait(10);
+        const int tlWidth = tl->width(), blWidth = bl->width();
+        auto* seam = root.handle(1);
+        const QPoint start(center(seam).x(), origin(seam).y() + 40);
+        auto* upper = dragSegment(seam, start, QPoint(30, 0));
+        QVERIFY(upper);
+        release(upper, start + QPoint(30, 0));
+        QCOMPARE(tl->width(), tlWidth + 30);
+        QCOMPARE(bl->width(), blWidth);
+        QVERIFY(closed->isHidden());
+        QCOMPARE(closed->parentWidget(), wrapper);
     }
 };
 
